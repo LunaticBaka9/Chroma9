@@ -1,0 +1,36 @@
+# Python / Desktop caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+build/
+
+# Local media & runtime binaries (auto-managed by ffmpeg_manager.py)
+bin/
+dist/
+exports/
+imports/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.apk
+*.aab
+
+# Android / Gradle build outputs & machine-local SDK path
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/*.iml
+android/**/*.hprof
+android/.cxx/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
