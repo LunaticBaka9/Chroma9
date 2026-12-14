@@ -13,8 +13,8 @@ tools/
 *.exe
 *.ico
 
-# Local media & packaging outputs (bin/ffmpeg & bin/ffprobe are tracked via Git LFS)
-bin/.fetched_by_lofi_studio.json
+# Local media, packaging outputs, and runtime binaries (auto-managed by ffmpeg_manager.py)
+bin/
 dist/
 exports/
 imports/
