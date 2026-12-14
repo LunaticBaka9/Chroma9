@@ -83,6 +83,10 @@ def build_portable_dist(mode: str, out_dir: Path, *, allow_download: bool, copy_
         src = PROJECT_DIR / fname
         if src.is_file():
             shutil.copy2(src, dist_root / fname)
+    icon_src = PROJECT_DIR / "assets" / "lofi_studio_icon.png"
+    if icon_src.is_file():
+        (dist_root / "assets").mkdir(exist_ok=True)
+        shutil.copy2(icon_src, dist_root / "assets" / "lofi_studio_icon.png")
     for sub in ("presets", "imports", "exports"):
         (dist_root / sub).mkdir(exist_ok=True)
 

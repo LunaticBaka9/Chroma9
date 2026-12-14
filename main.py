@@ -39,9 +39,44 @@ from presets import (
 )
 
 APP_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = APP_DIR / "assets"
+APP_ICON_PATH = ASSETS_DIR / "lofi_studio_icon.png"
 IMPORTS_DIR = APP_DIR / "imports"
 EXPORTS_DIR = APP_DIR / "exports"
 PRESETS_DIR = APP_DIR / "presets"
+DESKTOP_APP_ID = "lofi-studio-desktop"
+
+
+def resolve_app_icon_path() -> Path | None:
+    """Resolve the bundled Lo-Fi Studio icon path across source and packaged runs."""
+    candidates: list[Path] = [APP_ICON_PATH]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "lofi_studio_icon.png")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_app_icon() -> QtGui.QIcon:
+    """Build a crisp multi-size QIcon from assets/lofi_studio_icon.png."""
+    icon_path = resolve_app_icon_path()
+    if icon_path is None:
+        return QtGui.QIcon()
+    src = QtGui.QPixmap(str(icon_path))
+    if src.isNull():
+        return QtGui.QIcon()
+    icon = QtGui.QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        scaled = src.scaled(
+            size,
+            size,
+            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+            QtCore.Qt.TransformationMode.SmoothTransformation,
+        )
+        icon.addPixmap(scaled)
+    return icon
 
 DARK_STYLESHEET = """
 #MainRoot {
@@ -1616,6 +1651,9 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
     def __init__(self, initial_media: list[str] | str | None = None) -> None:
         super().__init__()
         self.setWindowTitle("Lo-Fi Studio — Neo-Retro 影像与调色工具箱")
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self.resize(1460, 920)
         self.setMinimumSize(1120, 720)
 
@@ -1728,6 +1766,23 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         lay = QtWidgets.QHBoxLayout(bar)
         lay.setContentsMargins(12, 7, 12, 7)
         lay.setSpacing(6)
+
+        icon_path = resolve_app_icon_path()
+        if icon_path is not None:
+            brand_pm = QtGui.QPixmap(str(icon_path))
+            if not brand_pm.isNull():
+                brand_icon = QtWidgets.QLabel()
+                brand_icon.setFixedSize(26, 26)
+                brand_icon.setPixmap(
+                    brand_pm.scaled(
+                        26,
+                        26,
+                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                        QtCore.Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                brand_icon.setToolTip("Lo-Fi Studio")
+                lay.addWidget(brand_icon)
 
         title = QtWidgets.QLabel("LO-FI STUDIO")
         title.setObjectName("AppTitle")
@@ -3705,7 +3760,12 @@ def main() -> int:
 
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Lo-Fi Studio")
+    app.setApplicationDisplayName("Lo-Fi Studio")
     app.setOrganizationName("LoFiStudio")
+    app.setDesktopFileName(DESKTOP_APP_ID)
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
     app.setStyle("Fusion")
     app.setPalette(build_dark_palette())
 
