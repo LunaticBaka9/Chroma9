@@ -324,7 +324,13 @@ class StudioViewModel : ViewModel() {
     }
 
     fun setCompareMode(mode: CompareMode) {
-        _uiState.update { it.copy(compareMode = mode) }
+        _uiState.update { st ->
+            st.copy(
+                compareMode = mode,
+                bypassEnabled = false,
+                statusMessage = "已切换到「${mode.label}」预览模式"
+            )
+        }
     }
 
     fun toggleBypass() {
@@ -332,10 +338,9 @@ class StudioViewModel : ViewModel() {
             val next = !st.bypassEnabled
             st.copy(
                 bypassEnabled = next,
-                statusMessage = if (next) "已开启基准直出对照（临时旁路所有调色与特效）" else "已恢复实时效果预览"
+                statusMessage = if (next) "已开启基准直出对照（可继续调参或切换视图）" else "已退出基准直出，恢复效果预览"
             )
         }
-        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun selectTab(tab: ControlTab) {
@@ -461,17 +466,6 @@ class StudioViewModel : ViewModel() {
             val orig = st.originalBitmap ?: return@launch
             val item = st.activeItem ?: return@launch
 
-            if (st.bypassEnabled) {
-                _uiState.update {
-                    it.copy(
-                        processedBitmap = orig,
-                        isRenderingPreview = false,
-                        renderBadgeText = "基准直出对照 · 已旁路滤镜"
-                    )
-                }
-                return@launch
-            }
-
             _uiState.update { it.copy(isRenderingPreview = true) }
             val result = withContext(Dispatchers.Default) {
                 LoFiBitmapEngine.render(
@@ -486,7 +480,7 @@ class StudioViewModel : ViewModel() {
             }
             val nodeCount = result.activeNodes.size
             val badge = if (nodeCount == 0) {
-                "⚡ ${result.elapsedMs} ms · 原片直通"
+                "⚡ ${result.elapsedMs} ms · 原片"
             } else {
                 "⚡ ${result.elapsedMs} ms · $nodeCount 节点"
             }

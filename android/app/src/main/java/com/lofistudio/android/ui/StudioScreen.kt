@@ -26,6 +26,9 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -35,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lofistudio.android.ui.components.ControlPanel
+import com.lofistudio.android.ui.components.FullscreenPreviewDialog
 import com.lofistudio.android.ui.components.PreviewStage
 import com.lofistudio.android.ui.components.TopMediaStrip
 import com.lofistudio.android.ui.theme.LoFiColors
@@ -48,6 +52,7 @@ fun StudioScreen(
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var isFullscreenPreview by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -91,6 +96,11 @@ fun StudioScreen(
                         onSeekVideo = { viewModel.seekVideo(context, it) },
                         onImportClick = onImportClick,
                         onLoadDemoClick = { viewModel.loadDemoSample(context) },
+                        onOpenFullscreen = {
+                            if (state.activeItem != null && state.originalBitmap != null) {
+                                isFullscreenPreview = true
+                            }
+                        },
                         modifier = Modifier
                             .weight(0.56f)
                             .fillMaxHeight()
@@ -127,6 +137,11 @@ fun StudioScreen(
                         onSeekVideo = { viewModel.seekVideo(context, it) },
                         onImportClick = onImportClick,
                         onLoadDemoClick = { viewModel.loadDemoSample(context) },
+                        onOpenFullscreen = {
+                            if (state.activeItem != null && state.originalBitmap != null) {
+                                isFullscreenPreview = true
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.44f)
@@ -165,6 +180,25 @@ fun StudioScreen(
                     modifier = Modifier.weight(1f)
                 )
             }
+        }
+
+        // Fullscreen Preview Modal
+        val activeItem = state.activeItem
+        val origBmp = state.originalBitmap
+        val procBmp = state.processedBitmap
+        if (isFullscreenPreview && activeItem != null && origBmp != null && procBmp != null) {
+            FullscreenPreviewDialog(
+                activeItem = activeItem,
+                originalBitmap = origBmp,
+                processedBitmap = procBmp,
+                compareMode = state.compareMode,
+                bypassEnabled = state.bypassEnabled,
+                renderBadgeText = state.renderBadgeText,
+                onCompareModeChange = { viewModel.setCompareMode(it) },
+                onToggleBypass = { viewModel.toggleBypass() },
+                onSeekVideo = { viewModel.seekVideo(context, it) },
+                onDismiss = { isFullscreenPreview = false }
+            )
         }
 
         // Export Progress Banner Overlay
