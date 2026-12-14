@@ -1,24 +1,176 @@
-# Lo-Fi Studio
+<p align="center">
+  <img src="./assets/lofi_studio_icon.png" alt="Chroma9 Icon" width="128" />
+</p>
 
-Neo-Retro / Lo-Fi 影像与调色工具箱，包含 **Linux 桌面端（Python + PySide6 + FFmpeg）** 与 **Android 原生端 MVP（Kotlin + Jetpack Compose）**。
+<h1 align="center">Chroma9</h1>
 
-## 目录结构
+<p align="center">
+  <strong>Cross-Platform Neo-Retro / Lo-Fi Video &amp; Photo Color Grading Studio</strong>
+</p>
 
-- 桌面端（根目录）：
-  - `main.py`：PySide6 深色独立主题主界面、双屏/滑块分屏对比、多素材独立参数工作流、点击数值输入、单条/批量导出与 ADB 拉取队列
-  - `engine.py`：FFmpeg 动态滤镜链构建（影调曲线、冷暖分离、降采样回弹、Bloom 柔光、色散紫边、胶片颗粒、王家卫抽帧 `tmix`、VLC 老片回放、CRT 扫描线、边缘漏光、VHS 磁带底边扰动、自由文字层、日期戳）
-  - `presets.py`：内置风格模板与 JSON 预设导入导出
-  - `ffmpeg_manager.py`：独立 `ffmpeg` / `ffprobe` 解析、能力自检与自动拉取缓存封装（`LOFI_FFMPEG_BIN` → `bin/` → 自动拉取 → 系统 `PATH` 兜底）
-  - `adb_tools.py`：ADB 设备检测与相机目录拉取
-  - `build_package.py` / `run.sh`：打包与启动脚本
-- Android 原生端（`android/`）：
-  - Kotlin + Jetpack Compose 竖屏/横屏自适应界面、顶部多素材独立参数切换条、分屏/双屏/基准直出预览（双指缩放平移）
-  - 原生 `LoFiBitmapEngine` 像素 LUT/Canvas 滤镜管线 + `VideoExportEngine`（`MediaCodec` H.264 + `MediaMuxer` + Step-Print `tmix`）
-  - 原生 SAF / Photo Picker 导入与 `cacheDir` → `MediaStore` 相册导出
-  - `android/build_and_deploy_droidloom.sh`：Gradle 编译并一键通过 `droidloomctl` 安装与启动验证
-- 资源目录：`assets/lofi_studio_icon.png`
+<p align="center">
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-## 快速运行
+---
 
-- 桌面端：`./run.sh` 或 `python3 main.py`
-- Android 端：`./android/build_and_deploy_droidloom.sh`（或使用 Android Studio 打开 `android/` 目录）
+## 1. Features & Supported Platforms
+
+**Chroma9** combines real-time Lo-Fi video post-processing, film emulation, retro playback FX, and custom typography overlays into a unified cross-platform workflow across **Linux**, **Windows**, and **Android**.
+
+### Supported Platforms
+
+| Platform | Tech Stack | Distribution Format | Minimum Requirements |
+| :--- | :--- | :--- | :--- |
+| **Linux (x86_64)** | Python + PySide6 + FFmpeg | `Chroma9-x86_64.AppImage` / Source | Wayland (KDE Plasma 6) or X11 |
+| **Windows (x86_64)** | Python + PySide6 + FFmpeg | `Chroma9.exe` (onefile) / `Chroma9-windows-onedir.zip` / Source | Windows 10 / 11 (64-bit) |
+| **Android** | Kotlin + Jetpack Compose + MediaCodec/MediaMuxer | `Chroma9.apk` / `Chroma9-debug.apk` (`com.lunaticbaka.chroma9`) | Android 8.0+ (API 26+), `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` |
+
+### Core Features
+
+- **Real-Time Comparison Preview**:
+  - Side-by-side split, interactive pixel-aligned split-wipe divider, and one-click **Baseline Bypass** (view untouched original without locking controls).
+  - Pinch-to-zoom, pan, and click-to-fullscreen preview on Android; live frame scrub & 3-second clip preview on desktop.
+- **Per-Item Independent Multi-Media Workflow**:
+  - Import multiple videos and photos into the top media strip; every item independently stores its own color grading, retro FX, and custom text settings with status tags, single-item reset, apply-to-all baseline, and single/batch export.
+- **Built-in Neo-Retro Style Presets**:
+  - **Wong Kar-Wai HK** (`14 fps` step-print + `tmix` 4-frame trails → `24 fps` output, cyan shadows & neon-warm highlights, halation bloom, vignette)
+  - **VLC Vintage Playback** (bilinear downscale-bounce softness, low-bitrate muted chroma & edge softening)
+  - **JP Cold Film**, **Night Walk DV**, **Sunset Vintage**, **Low-Res Retro**, and **Neutral Reset**, with JSON preset import/export and live FFmpeg CLI export on desktop.
+- **Fine-Grained Grading, Optics & Retro FX**:
+  - **Tone & Color**: Brightness, contrast, gamma, black lift/fade, highlight roll-off, saturation, shadow/highlight color temperature split, green→cyan shift, global hue, plus click-to-type clamped numeric input on every slider.
+  - **Lo-Fi Optics**: Downscale bounce width, highlight bloom/halation (threshold, sigma, opacity), horizontal/vertical chromatic aberration, film grain, and vignette.
+  - **Motion & Retro Playback**: Step-Print FPS + weighted `tmix` trails, VLC playback softness, CRT scanlines, left/right warm film light leaks, VHS bottom head-switch tracking softness, and classic amber corner date stamp.
+  - **Streamlined Custom Free Text Layer**: One-click quick-fill templates, auto-enable on edit, safe margins (`4.5%–5%`), CJK + Latin font support, position/size/color controls, and collapsible XY/stroke/shadow/time-window options.
+- **Self-Contained Runtime & Media Flow**:
+  - **Desktop**: `ffmpeg_manager.py` resolves `LOFI_FFMPEG_BIN` → local `bin/` → automatic static FFmpeg fetch into `bin/` → system `PATH` fallback, with filter/encoder capability self-checks (`drawtext`, `geq`, `tmix`, `curves`, `gblur`, `libx264`). Includes optional ADB camera pull & batch queue.
+  - **Android**: Native SAF / Photo Picker multi-select import, cache-first export → `MediaStore` (`Pictures/LoFiStudio` & `Movies/LoFiStudio`) with `{stem}_lofi.{ext}` naming, H.264 hardware/software encoding + lossless AAC audio passthrough, and fixed V1+V2+V3 APK signing for seamless upgrades.
+
+---
+
+## 2. Installation
+
+Download prebuilt packages from the [GitHub Releases](https://github.com/LunaticBaka9/Chroma9/releases) page.
+
+### Windows (`x86_64`)
+
+Choose either distribution:
+- **Single-file (`Chroma9.exe`)**: Download and double-click `Chroma9.exe` directly.
+- **Directory bundle (`Chroma9-windows-onedir.zip`, faster startup)**: Extract the zip and run `Chroma9\Chroma9.exe`.
+
+> **FFmpeg Note**: On first launch without a local `bin\ffmpeg.exe`, Chroma9 automatically downloads a static GPL FFmpeg build into the sibling `bin\` folder (or falls back to `ffmpeg` in system `PATH` / `LOFI_FFMPEG_BIN`).
+
+### Linux (`x86_64`)
+
+Download `Chroma9-x86_64.AppImage`, grant execute permission, and run:
+
+```bash
+chmod +x Chroma9-x86_64.AppImage
+./Chroma9-x86_64.AppImage
+```
+
+> If FUSE is unavailable in your environment, run with:
+> ```bash
+> APPIMAGE_EXTRACT_AND_RUN=1 ./Chroma9-x86_64.AppImage
+> ```
+> Like Windows, FFmpeg is automatically fetched into `bin/` beside the AppImage on first run if not already present (or set `LOFI_FFMPEG_BIN=/path/to/ffmpeg`).
+
+### Android (8.0+ / API 26+)
+
+- **Direct Install on Phone**: Download **`Chroma9.apk`** (recommended release build, ~11 MB) or `Chroma9-debug.apk` from Releases, tap to install, and allow installing from unknown sources if prompted.
+- **Install via ADB**:
+  ```bash
+  adb install -r Chroma9.apk
+  ```
+- **Droidloom (Linux Wayland Android Runtime)**:
+  ```bash
+  droidloomctl install Chroma9-debug.apk
+  droidloomctl launch com.lunaticbaka.chroma9
+  ```
+
+---
+
+## 3. Building from Source
+
+### Clone the Repository
+
+```bash
+git clone https://github.com/LunaticBaka9/Chroma9.git
+cd Chroma9
+```
+
+### Desktop (Linux / Windows)
+
+#### Run Directly from Source
+
+Requires **Python 3.10+** and **PySide6**:
+
+```bash
+pip install PySide6
+python3 main.py
+```
+
+On Linux, you can also run `./run.sh`. FFmpeg will auto-download into `bin/` on first run (or use your system `ffmpeg` in `PATH`).
+
+#### Package Linux AppImage
+
+Requires `PySide6`, `Pillow`, `pyinstaller`, and `mksquashfs` (`appimagetool` is fetched automatically into `tools/` if absent):
+
+```bash
+uv venv .venv-build
+uv pip install --python .venv-build/bin/python PySide6 Pillow pyinstaller
+
+# Light mode (auto-fetches FFmpeg at runtime)
+.venv-build/bin/python build_package.py --target appimage --mode light --out dist
+
+# Embedded mode (bundles local bin/ffmpeg & bin/ffprobe offline)
+.venv-build/bin/python build_package.py --target appimage --mode embedded --out dist
+```
+
+Output: `dist/Chroma9-x86_64.AppImage`.
+
+#### Package Windows `.exe` (`onedir` & `onefile`)
+
+On a Windows 10/11 machine (or Windows VM):
+- **One-click script**: Run `build_win10.bat` (auto-bootstraps standalone Python 3.11 via `uv.exe` if present, or uses system Python 3, then builds both `onedir` and `onefile`).
+- **Manual build**:
+  ```bat
+  pip install PySide6 Pillow pyinstaller
+  python build_package.py --target windows-onedir --mode light --out dist
+  python build_package.py --target windows-onefile --mode light --out dist
+  ```
+
+Outputs: `dist\Chroma9\Chroma9.exe` (`onedir`) and `dist\Chroma9.exe` (`onefile`).
+
+### Android (`android/`)
+
+Requires **JDK 17+ / 21** and **Android SDK (API 35, Build-Tools 35.0.0)**.
+
+1. **Configure SDK path**: Create `android/local.properties`:
+   ```properties
+   sdk.dir=/path/to/Android/Sdk
+   ```
+2. **(Optional) Fixed Local Signing Keystore**: Copy `android/keystore.properties.example` to `android/keystore.properties` (git-ignored) and point `storeFile` to your `.jks` keystore so both `debug` and `release` builds share a consistent V1+V2+V3 signature across machines:
+   ```properties
+   storeFile=keystore/lofi-studio.jks
+   storePassword=YOUR_PASSWORD
+   keyAlias=lofi-studio
+   keyPassword=YOUR_PASSWORD
+   ```
+3. **Build APKs**:
+   ```bash
+   cd android
+   ./gradlew assembleDebug assembleRelease
+   ```
+   Outputs:
+   - `android/app/build/outputs/apk/debug/Chroma9-debug.apk`
+   - `android/app/build/outputs/apk/release/Chroma9.apk`
+4. **Build & Deploy to Droidloom**:
+   ```bash
+   ./android/build_and_deploy_droidloom.sh
+   ```
+5. **Run Connected Video Export E2E Instrumentation Tests**:
+   ```bash
+   cd android
+   ./gradlew connectedDebugAndroidTest
+   ```
