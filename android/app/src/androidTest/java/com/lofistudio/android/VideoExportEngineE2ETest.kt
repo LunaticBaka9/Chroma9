@@ -137,6 +137,10 @@ class VideoExportEngineE2ETest {
             val elapsedMs = System.currentTimeMillis() - t0
             assertTrue("Video export failed: ${result.exceptionOrNull()}", result.isSuccess)
             val outName = result.getOrThrow()
+            assertTrue(
+                "Expected {原名}_lofi.mp4 naming, got $outName",
+                outName.startsWith("lofi_e2e_wkw_24fps_lofi") && outName.endsWith(".mp4")
+            )
             Log.i(TAG, "Exported $outName in ${elapsedMs}ms (${milestones.size} milestones)")
 
             // 5. Verify output exists in MediaStore (Movies/LoFiStudio) with both video & audio tracks

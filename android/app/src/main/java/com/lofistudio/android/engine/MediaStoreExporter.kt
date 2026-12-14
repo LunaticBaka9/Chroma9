@@ -108,13 +108,37 @@ object MediaStoreExporter {
         item: MediaItemState,
         onProgress: (Float, String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
-        val stem = item.displayName.substringBeforeLast('.').ifBlank { "lofi_${System.currentTimeMillis()}" }
-        val ts = System.currentTimeMillis() % 100000
-        val outFileName = if (item.isVideo) "${stem}_lofi_$ts.mp4" else "${stem}_lofi_$ts.jpg"
-        val cacheFile = File(context.cacheDir, outFileName)
+        val rawName = item.displayName.trim()
+        val hasDot = rawName.lastIndexOf('.') > 0
+        val stem = (if (hasDot) rawName.substringBeforeLast('.') else rawName)
+            .ifBlank { "media_${System.currentTimeMillis()}" }
+        val origExt = if (hasDot) rawName.substringAfterLast('.').lowercase() else ""
+
+        val (outExt, mimeType, imageFormat) = if (item.isVideo) {
+            Triple("mp4", "video/mp4", null)
+        } else {
+            when (origExt) {
+                "png" -> Triple("png", "image/png", Bitmap.CompressFormat.PNG)
+                "webp" -> Triple(
+                    "webp",
+                    "image/webp",
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Bitmap.CompressFormat.WEBP
+                    }
+                )
+                "jpeg" -> Triple("jpeg", "image/jpeg", Bitmap.CompressFormat.JPEG)
+                else -> Triple("jpg", "image/jpeg", Bitmap.CompressFormat.JPEG)
+            }
+        }
+
+        val outFileName = "${stem}_lofi.${outExt}"
+        val cacheFile = File(context.cacheDir, "tmp_${System.nanoTime()}_${outFileName}")
 
         try {
-            if (item.isVideo) {
+            val savedName = if (item.isVideo) {
                 onProgress(0.05f, "准备导出视频: ${item.displayName}")
                 VideoExportEngine.exportVideoToCache(
                     context = context,
@@ -124,7 +148,7 @@ object MediaStoreExporter {
                     onProgress = onProgress
                 )
                 onProgress(0.98f, "正在写入相册 (Movies/LoFiStudio)...")
-                publishToMediaStore(context, cacheFile, outFileName, isVideo = true)
+                publishToMediaStore(context, cacheFile, outFileName, mimeType, isVideo = true)
             } else {
                 onProgress(0.15f, "正在解码高清图片...")
                 val fullBmp = decodeImageWithExif(context, item.uri, maxEdge = 2560)
@@ -140,14 +164,16 @@ object MediaStoreExporter {
                 if (fullBmp !== rendered) fullBmp.recycle()
                 onProgress(0.82f, "正在写入缓存...")
                 FileOutputStream(cacheFile).use { fos ->
-                    rendered.compress(Bitmap.CompressFormat.JPEG, 94, fos)
+                    val fmt = imageFormat ?: Bitmap.CompressFormat.JPEG
+                    val quality = if (fmt == Bitmap.CompressFormat.PNG) 100 else 94
+                    rendered.compress(fmt, quality, fos)
                 }
                 rendered.recycle()
                 onProgress(0.95f, "正在写入相册 (Pictures/LoFiStudio)...")
-                publishToMediaStore(context, cacheFile, outFileName, isVideo = false)
+                publishToMediaStore(context, cacheFile, outFileName, mimeType, isVideo = false)
             }
-            onProgress(1.0f, "导出完成: $outFileName")
-            Result.success(outFileName)
+            onProgress(1.0f, "导出完成: $savedName")
+            Result.success(savedName)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -155,7 +181,13 @@ object MediaStoreExporter {
         }
     }
 
-    private fun publishToMediaStore(context: Context, cacheFile: File, displayName: String, isVideo: Boolean) {
+    private fun publishToMediaStore(
+        context: Context,
+        cacheFile: File,
+        displayName: String,
+        mimeType: String,
+        isVideo: Boolean
+    ): String {
         val resolver = context.contentResolver
         val collection = if (isVideo) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -179,7 +211,7 @@ object MediaStoreExporter {
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-            put(MediaStore.MediaColumns.MIME_TYPE, if (isVideo) "video/mp4" else "image/jpeg")
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -198,6 +230,7 @@ object MediaStoreExporter {
                 val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                 resolver.update(targetUri, done, null, null)
             }
+            return queryDisplayName(context, targetUri) ?: displayName
         } catch (e: Exception) {
             resolver.delete(targetUri, null, null)
             throw e
