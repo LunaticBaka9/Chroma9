@@ -1,8 +1,38 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.isFile) {
+        FileInputStream(keystorePropsFile).use { load(it) }
+    }
+}
+
+val fixedStorePath = (keystoreProps.getProperty("storeFile")
+    ?: System.getenv("LOFI_KEYSTORE_PATH"))?.trim().orEmpty()
+val fixedStorePassword = (keystoreProps.getProperty("storePassword")
+    ?: System.getenv("LOFI_STORE_PASSWORD"))?.trim().orEmpty()
+val fixedKeyAlias = (keystoreProps.getProperty("keyAlias")
+    ?: System.getenv("LOFI_KEY_ALIAS"))?.trim().orEmpty()
+val fixedKeyPassword = (keystoreProps.getProperty("keyPassword")
+    ?: System.getenv("LOFI_KEY_PASSWORD"))?.trim().orEmpty()
+
+val fixedKeystoreFile = if (fixedStorePath.isNotEmpty()) {
+    val direct = file(fixedStorePath)
+    if (direct.isFile) direct else rootProject.file(fixedStorePath)
+} else null
+
+val hasFixedKeystore = fixedKeystoreFile != null &&
+    fixedKeystoreFile.isFile &&
+    fixedStorePassword.isNotEmpty() &&
+    fixedKeyAlias.isNotEmpty() &&
+    fixedKeyPassword.isNotEmpty()
 
 android {
     namespace = "com.lofistudio.android"
@@ -12,17 +42,44 @@ android {
         applicationId = "com.lofistudio.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-mvp"
+        versionCode = 2
+        versionName = "0.1.2-mvp"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+        if (hasFixedKeystore) {
+            create("lofiFixed") {
+                storeFile = fixedKeystoreFile
+                storePassword = fixedStorePassword
+                keyAlias = fixedKeyAlias
+                keyPassword = fixedKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            if (hasFixedKeystore) {
+                signingConfig = signingConfigs.getByName("lofiFixed")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasFixedKeystore) {
+                signingConfig = signingConfigs.getByName("lofiFixed")
+            }
         }
     }
 

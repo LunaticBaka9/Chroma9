@@ -29,6 +29,13 @@ android/*.iml
 android/**/*.hprof
 android/.cxx/
 
+# Local Android signing keystores & credentials (never commit)
+*.jks
+*.keystore
+*.p12
+android/keystore/
+android/keystore.properties
+
 # OS / Editor artifacts
 .DS_Store
 Thumbs.db

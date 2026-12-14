@@ -2,11 +2,7 @@ package com.lofistudio.android.viewmodel
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.Shader
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -126,20 +122,24 @@ class StudioViewModel : ViewModel() {
     }
 
     /**
-     * Generates a rich synthetic Neo-Retro night-street sample JPEG into cache and imports it,
-     * allowing immediate testing even when the gallery is empty.
+     * Extracts the bundled demo sample (`assets/demo_sample.jpg`) into cache and imports it,
+     * allowing immediate real-time grading, FX, custom text, and gallery export testing.
      */
     fun loadDemoSample(context: Context) {
         val appCtx = context.applicationContext
         viewModelScope.launch {
-            val demoFile = withContext(Dispatchers.IO) {
-                val file = File(appCtx.cacheDir, "lofi_demo_nightwalk.jpg")
-                if (!file.exists()) {
-                    val bmp = createDemoSceneBitmap(1280, 800)
-                    FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-                    bmp.recycle()
+            val (demoFile, sampleW, sampleH) = withContext(Dispatchers.IO) {
+                val file = File(appCtx.cacheDir, "lofi_demo_sample.jpg")
+                appCtx.assets.open("demo_sample.jpg").use { input ->
+                    FileOutputStream(file).use { output -> input.copyTo(output) }
                 }
-                file
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, opts)
+                Triple(
+                    file,
+                    opts.outWidth.coerceAtLeast(2),
+                    opts.outHeight.coerceAtLeast(2)
+                )
             }
             val demoUri = Uri.fromFile(demoFile)
             val existing = _uiState.value.mediaItems.firstOrNull { it.uri == demoUri }
@@ -152,10 +152,10 @@ class StudioViewModel : ViewModel() {
             val item = MediaItemState(
                 id = UUID.randomUUID().toString(),
                 uri = demoUri,
-                displayName = "night_walk_demo.jpg",
+                displayName = "demo_sample.jpg",
                 isVideo = false,
-                width = 1280,
-                height = 800,
+                width = sampleW,
+                height = sampleH,
                 params = baseTemplate,
                 baselineParams = baseTemplate,
                 presetKey = baseKey
@@ -164,7 +164,7 @@ class StudioViewModel : ViewModel() {
                 st.copy(
                     mediaItems = st.mediaItems + item,
                     activeItemId = item.id,
-                    statusMessage = "已载入内置夜景测试样本，可自由测试预设、特效、自由文字与相册导出"
+                    statusMessage = "已载入内置示例图，可自由测试预设、特效、自由文字与相册导出"
                 )
             }
             loadPreviewForItem(appCtx, item.id)
@@ -492,64 +492,5 @@ class StudioViewModel : ViewModel() {
                 )
             }
         }
-    }
-
-    private fun createDemoSceneBitmap(w: Int, h: Int): Bitmap {
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = Canvas(bmp)
-        val skyPaint = Paint().apply {
-            shader = LinearGradient(
-                0f, 0f, 0f, h * 0.65f,
-                intArrayOf(Color.rgb(18, 28, 48), Color.rgb(34, 62, 84), Color.rgb(110, 74, 82)),
-                floatArrayOf(0f, 0.65f, 1f),
-                Shader.TileMode.CLAMP
-            )
-        }
-        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), skyPaint)
-
-        // Wet street reflection gradient
-        val roadPaint = Paint().apply {
-            shader = LinearGradient(
-                0f, h * 0.62f, 0f, h.toFloat(),
-                intArrayOf(Color.rgb(24, 28, 36), Color.rgb(14, 18, 26)),
-                null,
-                Shader.TileMode.CLAMP
-            )
-        }
-        c.drawRect(0f, h * 0.62f, w.toFloat(), h.toFloat(), roadPaint)
-
-        // City silhouettes
-        val bldgPaint = Paint().apply { color = Color.rgb(16, 20, 28) }
-        c.drawRect(40f, h * 0.25f, 240f, h * 0.65f, bldgPaint)
-        c.drawRect(270f, h * 0.18f, 510f, h * 0.65f, bldgPaint)
-        c.drawRect(560f, h * 0.30f, 780f, h * 0.65f, bldgPaint)
-        c.drawRect(820f, h * 0.20f, 1080f, h * 0.65f, bldgPaint)
-        c.drawRect(1110f, h * 0.28f, 1250f, h * 0.65f, bldgPaint)
-
-        // Neon signs & streetlamps for Bloom / Color Split Testing
-        val neonPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        neonPaint.color = Color.rgb(255, 92, 68)
-        c.drawRoundRect(310f, h * 0.28f, 470f, h * 0.36f, 12f, 12f, neonPaint)
-        neonPaint.color = Color.rgb(72, 236, 212)
-        c.drawRoundRect(855f, h * 0.30f, 1035f, h * 0.39f, 12f, 12f, neonPaint)
-        neonPaint.color = Color.rgb(255, 224, 150)
-        c.drawCircle(665f, h * 0.42f, 34f, neonPaint)
-        neonPaint.color = Color.rgb(255, 248, 232)
-        c.drawCircle(665f, h * 0.42f, 16f, neonPaint)
-
-        // Reflections on wet street
-        neonPaint.color = Color.argb(115, 255, 92, 68)
-        c.drawRoundRect(320f, h * 0.69f, 455f, h * 0.86f, 18f, 18f, neonPaint)
-        neonPaint.color = Color.argb(115, 72, 236, 212)
-        c.drawRoundRect(870f, h * 0.68f, 1020f, h * 0.88f, 18f, 18f, neonPaint)
-        neonPaint.color = Color.argb(120, 255, 216, 130)
-        c.drawOval(610f, h * 0.70f, 720f, h * 0.90f, neonPaint)
-
-        // Foliage green patch (tests green->cyan shift)
-        neonPaint.color = Color.rgb(42, 138, 86)
-        c.drawCircle(155f, h * 0.58f, 75f, neonPaint)
-        c.drawCircle(225f, h * 0.61f, 60f, neonPaint)
-
-        return bmp
     }
 }
