@@ -69,7 +69,7 @@ fun TopMediaStrip(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "LO-FI STUDIO",
+                    text = "Chroma9",
                     color = LoFiColors.AccentTeal,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,

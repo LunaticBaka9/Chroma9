@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Lo-Fi Studio — Neo-Retro / Lo-Fi 影像与调色工具箱
-PySide6 + FFmpeg desktop studio for KDE Plasma 6 / Wayland.
+Chroma9 — Neo-Retro / Lo-Fi 影像与调色工具箱
+PySide6 + FFmpeg desktop studio for Linux (KDE Plasma 6 / Wayland) & Windows.
 """
 
 from __future__ import annotations
@@ -38,21 +38,31 @@ from presets import (
     save_preset_json,
 )
 
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = ffmpeg_manager.get_app_base_dir()
 ASSETS_DIR = APP_DIR / "assets"
 APP_ICON_PATH = ASSETS_DIR / "lofi_studio_icon.png"
 IMPORTS_DIR = APP_DIR / "imports"
 EXPORTS_DIR = APP_DIR / "exports"
 PRESETS_DIR = APP_DIR / "presets"
-DESKTOP_APP_ID = "lofi-studio-desktop"
+DESKTOP_APP_ID = "chroma9"
 
 
 def resolve_app_icon_path() -> Path | None:
-    """Resolve the bundled Lo-Fi Studio icon path across source and packaged runs."""
-    candidates: list[Path] = [APP_ICON_PATH]
+    """Resolve the bundled Chroma9 icon path across source, AppImage, and PyInstaller runs."""
+    candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidates.append(Path(meipass) / "assets" / "lofi_studio_icon.png")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "assets" / "lofi_studio_icon.png")
+        candidates.append(exe_dir / "_internal" / "assets" / "lofi_studio_icon.png")
+    appdir = os.environ.get("APPDIR", "").strip()
+    if appdir:
+        candidates.append(Path(appdir) / "chroma9.png")
+        candidates.append(Path(appdir) / "usr" / "share" / "icons" / "hicolor" / "512x512" / "apps" / "chroma9.png")
+    candidates.append(APP_ICON_PATH)
+    candidates.append(Path(__file__).resolve().parent / "assets" / "lofi_studio_icon.png")
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -1650,7 +1660,7 @@ class ClipPreviewDialog(QtWidgets.QDialog):
 class LoFiStudioWindow(QtWidgets.QMainWindow):
     def __init__(self, initial_media: list[str] | str | None = None) -> None:
         super().__init__()
-        self.setWindowTitle("Lo-Fi Studio — Neo-Retro 影像与调色工具箱")
+        self.setWindowTitle("Chroma9")
         app_icon = load_app_icon()
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
@@ -1781,10 +1791,10 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
                         QtCore.Qt.TransformationMode.SmoothTransformation,
                     )
                 )
-                brand_icon.setToolTip("Lo-Fi Studio")
+                brand_icon.setToolTip("Chroma9")
                 lay.addWidget(brand_icon)
 
-        title = QtWidgets.QLabel("LO-FI STUDIO")
+        title = QtWidgets.QLabel("Chroma9")
         title.setObjectName("AppTitle")
         lay.addWidget(title)
 
@@ -3759,9 +3769,9 @@ def main() -> int:
         os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
 
     app = QtWidgets.QApplication(sys.argv)
-    app.setApplicationName("Lo-Fi Studio")
-    app.setApplicationDisplayName("Lo-Fi Studio")
-    app.setOrganizationName("LoFiStudio")
+    app.setApplicationName("Chroma9")
+    app.setApplicationDisplayName("Chroma9")
+    app.setOrganizationName("Chroma9")
     app.setDesktopFileName(DESKTOP_APP_ID)
     app_icon = load_app_icon()
     if not app_icon.isNull():

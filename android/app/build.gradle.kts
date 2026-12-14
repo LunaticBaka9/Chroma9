@@ -39,12 +39,26 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.lofistudio.android"
+        applicationId = "com.lunaticbaka.chroma9"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.2-mvp"
+        versionCode = 3
+        versionName = "0.2.0-chroma9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    applicationVariants.all {
+        val variantName = name
+        outputs.all {
+            val outImpl = this as? com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            if (outImpl != null) {
+                outImpl.outputFileName = if (variantName == "release") {
+                    "Chroma9.apk"
+                } else {
+                    "Chroma9-$variantName.apk"
+                }
+            }
+        }
     }
 
     signingConfigs {

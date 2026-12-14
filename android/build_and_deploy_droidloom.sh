@@ -13,14 +13,14 @@ else
   "$GRADLE_BIN" assembleDebug
 fi
 
-APK_PATH="$SCRIPT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-echo "[Lo-Fi Studio Android] Built APK: $APK_PATH"
+APK_PATH="$SCRIPT_DIR/app/build/outputs/apk/debug/Chroma9-debug.apk"
+echo "[Chroma9 Android] Built APK: $APK_PATH"
 
 if command -v droidloomctl >/dev/null 2>&1; then
-  echo "[Lo-Fi Studio Android] Installing via droidloomctl..."
+  echo "[Chroma9 Android] Installing via droidloomctl..."
   droidloomctl install "$APK_PATH"
-  echo "[Lo-Fi Studio Android] Launching com.lofistudio.android..."
-  droidloomctl launch com.lofistudio.android
+  echo "[Chroma9 Android] Launching com.lunaticbaka.chroma9..."
+  droidloomctl launch com.lunaticbaka.chroma9
 else
-  echo "[Lo-Fi Studio Android] droidloomctl not found in PATH; skipping install."
+  echo "[Chroma9 Android] droidloomctl not found in PATH; skipping install."
 fi

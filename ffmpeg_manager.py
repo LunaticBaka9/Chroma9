@@ -79,7 +79,10 @@ class FFmpegRuntimeInfo:
 
 
 def get_app_base_dir() -> Path:
-    """Return the writable application root directory (works for both source and frozen builds)."""
+    """Return the writable application root directory (works for source, AppImage, and frozen builds)."""
+    appimage = os.environ.get("APPIMAGE", "").strip()
+    if appimage:
+        return Path(appimage).resolve().parent
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
@@ -88,11 +91,23 @@ def get_app_base_dir() -> Path:
 def get_candidate_bin_dirs(base_dir: Path | None = None) -> list[Path]:
     """
     Return bin/ directories to check for bundled or cached ffmpeg binaries.
-    Handles PyInstaller _MEIPASS (embedded bundle) as well as <app_dir>/bin.
+    Handles AppImage APPDIR, PyInstaller _MEIPASS (embedded bundle), and <app_dir>/bin.
     """
     dirs: list[Path] = []
     root = base_dir if base_dir is not None else get_app_base_dir()
     dirs.append(root / "bin")
+    if getattr(sys, "frozen", False):
+        exe_bin = Path(sys.executable).resolve().parent / "bin"
+        if exe_bin not in dirs:
+            dirs.append(exe_bin)
+    appdir = os.environ.get("APPDIR", "").strip()
+    if appdir:
+        appdir_bin = Path(appdir) / "usr" / "bin" / "bin"
+        if appdir_bin not in dirs:
+            dirs.append(appdir_bin)
+        appdir_root_bin = Path(appdir) / "bin"
+        if appdir_root_bin not in dirs:
+            dirs.append(appdir_root_bin)
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         mp_bin = Path(meipass) / "bin"

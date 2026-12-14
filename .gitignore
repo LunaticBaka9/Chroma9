@@ -1,10 +1,17 @@
-# Python / Desktop caches
+# Python / Desktop caches & build toolchains
 __pycache__/
 *.py[cod]
 *.pyo
 .venv/
+.venv-build/
 venv/
 build/
+tools/
+*.spec
+*.AppDir/
+*.AppImage
+*.exe
+*.ico
 
 # Local media & runtime binaries (auto-managed by ffmpeg_manager.py)
 bin/
