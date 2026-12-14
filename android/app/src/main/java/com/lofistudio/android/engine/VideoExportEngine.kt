@@ -42,17 +42,40 @@ object VideoExportEngine {
             val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val (srcW, srcH) = if (rot == 90 || rot == 270) rawH to rawW else rawW to rawH
 
-            // Cap export edge to 1080p for reliable mobile MediaCodec performance & memory safety
-            val maxEdge = 1080
+            // Cap longest edge to 1920 (keeps 720p/1080p native while capping 4K for mobile MediaCodec safety)
+            val maxEdge = 1920
             val scale = if (max(srcW, srcH) > maxEdge) maxEdge.toFloat() / max(srcW, srcH) else 1f
             val outW = max(16, (((srcW * scale).roundToInt() / 16) * 16).coerceAtLeast(16))
             val outH = max(16, (((srcH * scale).roundToInt() / 16) * 16).coerceAtLeast(16))
+
+            // Prepare extractor to inspect source FPS and optional audio track
+            val audioExtractor = MediaExtractor()
+            var sourceAudioTrack = -1
+            var audioFormat: MediaFormat? = null
+            var detectedSrcFps = 24
+            try {
+                audioExtractor.setDataSource(context, inputUri, null)
+                for (i in 0 until audioExtractor.trackCount) {
+                    val tf = audioExtractor.getTrackFormat(i)
+                    val mime = tf.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("video/") && tf.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        runCatching {
+                            detectedSrcFps = tf.getInteger(MediaFormat.KEY_FRAME_RATE).coerceIn(12, 60)
+                        }
+                    } else if (mime.startsWith("audio/") && sourceAudioTrack < 0) {
+                        sourceAudioTrack = i
+                        audioFormat = tf
+                    }
+                }
+            } catch (_: Exception) {
+                sourceAudioTrack = -1
+            }
 
             val outFps = when {
                 p.fpsMode == "24" -> 24
                 p.fpsMode == "18" -> 18
                 p.stepPrintEnabled -> 24
-                else -> 24
+                else -> detectedSrcFps
             }
             val sampleFps = if (p.stepPrintEnabled) p.stepFps.coerceIn(10, 24) else outFps
             val tmixWeights = if (p.stepPrintEnabled) p.parsedTmixWeights() else floatArrayOf(1f)
@@ -77,25 +100,6 @@ object VideoExportEngine {
             var videoTrackIndex = -1
             var audioTrackIndex = -1
             var muxerStarted = false
-
-            // Prepare optional audio passthrough extractor
-            val audioExtractor = MediaExtractor()
-            var sourceAudioTrack = -1
-            var audioFormat: MediaFormat? = null
-            try {
-                audioExtractor.setDataSource(context, inputUri, null)
-                for (i in 0 until audioExtractor.trackCount) {
-                    val tf = audioExtractor.getTrackFormat(i)
-                    val mime = tf.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("audio/")) {
-                        sourceAudioTrack = i
-                        audioFormat = tf
-                        break
-                    }
-                }
-            } catch (_: Exception) {
-                sourceAudioTrack = -1
-            }
 
             val bufferInfo = MediaCodec.BufferInfo()
             var lastSampleIdx = -1
@@ -208,21 +212,41 @@ object VideoExportEngine {
 
                 drainEncoder(true)
 
-                // Copy audio track if present
+                // Copy audio track if present (skip negative AAC priming samples & enforce monotonic PTS)
                 if (muxerStarted && sourceAudioTrack >= 0 && audioTrackIndex >= 0) {
                     onProgress(0.96f, "正在封装音频轨...")
                     audioExtractor.selectTrack(sourceAudioTrack)
-                    val audioBuf = ByteBuffer.allocate(256 * 1024)
+                    audioExtractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    val audioBuf = ByteBuffer.allocateDirect(256 * 1024)
                     val aInfo = MediaCodec.BufferInfo()
+                    var lastAudioPts = -1L
+                    val maxAudioPtsUs = durMs * 1000L + 250_000L
                     while (true) {
+                        audioBuf.clear()
                         val size = audioExtractor.readSampleData(audioBuf, 0)
                         if (size < 0) break
+                        val rawPts = audioExtractor.sampleTime
+                        if (rawPts < 0L) {
+                            // AAC priming/encoder-delay frame before t=0: advance instead of aborting!
+                            if (!audioExtractor.advance()) break
+                            continue
+                        }
+                        if (rawPts > maxAudioPtsUs) break
+                        val pts = if (lastAudioPts >= 0L && rawPts <= lastAudioPts) lastAudioPts + 1L else rawPts
+                        lastAudioPts = pts
+                        val srcFlags = audioExtractor.sampleFlags
                         aInfo.offset = 0
                         aInfo.size = size
-                        aInfo.presentationTimeUs = audioExtractor.sampleTime
-                        aInfo.flags = audioExtractor.sampleFlags
+                        aInfo.presentationTimeUs = pts
+                        aInfo.flags = if ((srcFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                            MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        } else {
+                            0
+                        }
+                        audioBuf.position(0)
+                        audioBuf.limit(size)
                         muxer.writeSampleData(audioTrackIndex, audioBuf, aInfo)
-                        audioExtractor.advance()
+                        if (!audioExtractor.advance()) break
                     }
                 }
             } finally {

@@ -266,12 +266,17 @@ object MediaStoreExporter {
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? {
-        return try {
+        val fromResolver = try {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
         } catch (_: Exception) {
             null
         }
+        if (!fromResolver.isNullOrBlank()) return fromResolver
+        return uri.lastPathSegment
+            ?.substringAfterLast('/')
+            ?.substringAfterLast(':')
+            ?.takeIf { it.isNotBlank() }
     }
 }
