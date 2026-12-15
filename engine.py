@@ -522,8 +522,8 @@ def build_filter_graph(
         post_nodes.append(f"vignette=angle={p.vignette_angle:.3f}")
         active_names.append("Vignette")
 
-    # 4g. Conform output FPS BEFORE Film Dust so even Step-Print repeated frames
-    # receive brand-new per-frame random dust specks on every output frame
+    # 4g. Conform output FPS BEFORE Brightness Flicker / Film Dust / Film Scratches so even Step-Print
+    # repeated frames receive smooth per-frame lamp breathing and brand-new jumping dust/scratches
     if for_export and is_video:
         if force_output_fps is not None:
             post_nodes.append(f"fps={int(force_output_fps)}")
@@ -534,6 +534,26 @@ def build_filter_graph(
         elif p.step_print_enabled:
             post_nodes.append("fps=24")
             active_names.append("24fps")
+
+    # 4h. Vintage Projector Brightness Flicker (restrained multi-harmonic exposure breathing)
+    if p.brightness_flicker > 0.005:
+        kf = p.brightness_flicker
+        if for_export and is_video:
+            fl_expr = (
+                f"{kf:.3f}*(0.055*sin(2*PI*3.1*t)"
+                f"+0.035*sin(2*PI*7.3*t+1.1)"
+                f"+0.022*cos(2*PI*13.7*t+2.4))"
+            )
+            post_nodes.append(f"eq=brightness='{fl_expr}':eval=frame")
+        else:
+            t_s = (seed_offset / 24.0) if is_video else 0.08
+            delta = kf * (
+                0.055 * math.sin(2.0 * math.pi * 3.1 * t_s)
+                + 0.035 * math.sin(2.0 * math.pi * 7.3 * t_s + 1.1)
+                + 0.022 * math.cos(2.0 * math.pi * 13.7 * t_s + 2.4)
+            )
+            post_nodes.append(f"eq=brightness={delta:.4f}")
+        active_names.append(f"Flicker({kf:.2f})")
 
     # 5. Text & Retro Overlay Layers + final container format (ALWAYS AFTER Film Dust)
     tail_nodes: list[str] = []
@@ -629,12 +649,13 @@ def build_filter_graph(
             tail_nodes.append(f"scale={target_w}:{target_h}")
         tail_nodes.append("setsar=1,format=yuv420p")
 
-    # 3c & 4h. Combine optional Halation/Bloom branch (before post_nodes) and
-    # optional Film Dust/Specks branch (AFTER blurs/tmix/VLC/Bloom/vignette/output-FPS, before text/output)
+    # 3c & 4i. Combine optional Halation/Bloom branch (before post_nodes) and
+    # optional Film Dust / Film Scratches branches (AFTER blurs/tmix/VLC/Bloom/vignette/output-FPS/flicker, before text/output)
     use_bloom = p.bloom_opacity > 0.005
     use_dust = p.film_dust > 0.005
+    use_scratch = p.film_scratch > 0.005
 
-    if use_bloom or use_dust:
+    if use_bloom or use_dust or use_scratch:
         parts: list[str] = []
         cur_pad = input_pad
         pre_chain = ",".join(pre_nodes)
@@ -661,15 +682,18 @@ def build_filter_graph(
             parts.append(f"{cur_pad}{pre_chain}{pre_out}")
             cur_pad = pre_out
 
-        # Apply optics/retro FX + vignette + output FPS BEFORE Film Dust so dust is never blurred/washed out
+        # Apply optics/retro FX + vignette + output FPS + flicker BEFORE Film Dust & Scratches
         post_chain = ",".join(post_nodes)
         if post_chain:
-            if use_dust:
+            if use_dust or use_scratch:
                 fx_out = f"[{pad_prefix}fx_out]"
                 parts.append(f"{cur_pad}{post_chain}{fx_out}")
                 cur_pad = fx_out
             else:
                 tail_nodes = post_nodes + tail_nodes
+
+        def _p(tag: str) -> str:
+            return f"[{pad_prefix}{tag}]"
 
         if use_dust:
             # Resolution-proportional, spatially decorrelated (hflip/vflip) 3-strata Film Dust:
@@ -686,9 +710,6 @@ def build_filter_graph(
             n_flags = "t+u" if (is_video and for_export) else "u"
             base_seed = (seed_offset * 131) % 9973
             seeds = [17 + (base_seed + pr) % 997 for pr in (11, 41, 79, 127, 173, 229, 281, 347, 419)]
-
-            def _p(tag: str) -> str:
-                return f"[{pad_prefix}{tag}]"
 
             parts.append(f"{cur_pad}split=2{_p('d_base')}{_p('d_src')}")
             parts.append(f"{_p('d_src')}split=3{_p('d_sA')}{_p('d_sB')}{_p('d_sH')}")
@@ -742,6 +763,73 @@ def build_filter_graph(
             parts.append(f"{_p('d_bref')}format=gbrp{_p('d_brgb')}")
             parts.append(f"{_p('d_brgb')}{_p('d_full')}blend=all_mode=multiply:all_opacity={dust_op:.3f}{_p('d_out')}")
             cur_pad = _p("d_out")
+
+        if use_scratch:
+            # Film Scratches:
+            # - Layer 1 (640x120 -> 640x360): Near-vertical continuous & dashed film gate scratches
+            #   with organic wobble, slight tilt, multi-frame horizontal drift & burst appear/disappear.
+            # - Layer 2 (480x270 -> 640x360): Fine curled / S-wave hair-like filaments (1D horizontal
+            #   gblur + sinusoidal vertical displacement warp + tilt).
+            ks = p.film_scratch
+            active_names.append(f"FilmScratch({ks:.2f})")
+            n_flags = "t+u" if (is_video and for_export) else "u"
+            base_seed = (seed_offset * 197 + 37) % 9973
+            nf = f"(N+{seed_offset + 2})"
+
+            t1_x = f"(W*(0.24+0.04*sin({nf}*0.09+0.5))+4*sin({nf}*0.45))"
+            t1_on = f"gt(sin({nf}*0.27+0.3),-0.35)"
+            t2_x = f"(W*(0.71+0.05*cos({nf}*0.07+1.7))+3*cos({nf}*0.52))"
+            t2_on = f"gt(sin({nf}*0.33+2.1),{0.35 - 0.85 * ks:.3f})"
+            t3_x = f"(W*(0.48+0.06*sin({nf}*0.11+2.9))+3.5*sin({nf}*0.61))"
+            t3_on = f"gt(sin({nf}*0.41+4.0),{0.65 - 1.10 * ks:.3f})"
+            t4_x = f"(W*(0.85+0.04*cos({nf}*0.08+3.8))+2.5*sin({nf}*0.48))"
+            t4_on = f"gt(sin({nf}*0.37+5.2),{0.80 - 1.25 * ks:.3f})"
+
+            line_w = 0.68 + 0.45 * ks
+            d_val = int(round(92 - 72 * ks))
+            dash2 = f"gt(sin(Y*0.16+{nf}*1.9),-0.25)"
+            dash4 = f"gt(sin(Y*0.24-{nf}*2.3),-0.10)"
+            wob1 = f"0.8*sin(Y*0.07+{nf}*0.7)"
+            wob2 = f"1.0*cos(Y*0.06-{nf}*0.6)"
+            v_expr = (
+                f"if(gt({t1_on},0)*lt(abs(X-({t1_x}+{wob1})),{line_w:.2f}),{d_val},"
+                f"if(gt({t2_on},0)*gt({dash2},0)*lt(abs(X-({t2_x}+{wob2})),{line_w * 0.90:.2f}),{d_val + 15},"
+                f"if(gt({t3_on},0)*lt(abs(X-({t3_x}-{wob1})),{line_w * 0.82:.2f}),{d_val + 25},"
+                f"if(gt({t4_on},0)*gt({dash4},0)*lt(abs(X-({t4_x}+{wob2})),{line_w * 0.78:.2f}),{d_val + 30},255))))"
+            )
+
+            th_fil = int(round(79.5 + 4.5 * ks))
+            sf_s1 = 23 + (base_seed + 19) % 997
+            sf_s2 = 89 + (base_seed + 53) % 997
+            sf_s3 = 167 + (base_seed + 97) % 997
+            sc_op = round(0.55 + 0.40 * ks, 3)
+
+            parts.append(f"{cur_pad}split=2{_p('sc_base')}{_p('sc_src')}")
+            parts.append(f"{_p('sc_src')}split=2{_p('sc_vsrc')}{_p('sc_fsrc')}")
+            parts.append(
+                f"{_p('sc_vsrc')}scale=640:120:flags=fast_bilinear,format=yuv420p,"
+                f"geq=lum='{v_expr}':cb=128:cr=128,"
+                f"gblur=sigma=0.25,rotate=0.015:fillcolor=white,scale=640:360:flags=bilinear{_p('sc_vert')}"
+            )
+            parts.append(
+                f"{_p('sc_fsrc')}scale=480:270:flags=fast_bilinear,format=yuv420p,"
+                f"lutyuv=y=128:u=128:v=128,split=3{_p('sf1')}{_p('sf2')}{_p('sf3')}"
+            )
+            parts.append(f"{_p('sf1')}noise=c0s=100:c0f={n_flags}:c0_seed={sf_s1},lutyuv=y='if(lt(val,{th_fil}),0,255)':u=128:v=128{_p('sfm1')}")
+            parts.append(f"{_p('sf2')}noise=c0s=100:c0f={n_flags}:c0_seed={sf_s2},hflip,lutyuv=y='if(lt(val,{th_fil}),0,255)':u=128:v=128{_p('sfm2')}")
+            parts.append(f"{_p('sf3')}noise=c0s=100:c0f={n_flags}:c0_seed={sf_s3},vflip,lutyuv=y='if(lt(val,{th_fil}),0,255)':u=128:v=128{_p('sfm3')}")
+            parts.append(f"{_p('sfm1')}{_p('sfm2')}blend=all_mode=lighten{_p('sf12')}")
+            parts.append(
+                f"{_p('sf12')}{_p('sfm3')}blend=all_mode=lighten,gblur=sigma=8.5:sigmaV=0.18,"
+                f"lutyuv=y='clip((val-242)*255/11,0,255)':u=128:v=128,"
+                f"geq=lum='lum(X,clip(Y+7.0*sin(X*0.14+{nf}*1.7),0,H-1))':cb=128:cr=128,"
+                f"rotate=0.42:fillcolor=white,scale=640:360:flags=bilinear{_p('sc_fil')}"
+            )
+            parts.append(f"{_p('sc_vert')}{_p('sc_fil')}blend=all_mode=darken,format=gbrp{_p('sc_sm')}")
+            parts.append(f"{_p('sc_sm')}{_p('sc_base')}scale2ref=flags=bilinear{_p('sc_full')}{_p('sc_bref')}")
+            parts.append(f"{_p('sc_bref')}format=gbrp{_p('sc_brgb')}")
+            parts.append(f"{_p('sc_brgb')}{_p('sc_full')}blend=all_mode=multiply:all_opacity={sc_op:.3f}{_p('sc_out')}")
+            cur_pad = _p("sc_out")
 
         tail_chain = ",".join(tail_nodes)
         if tail_chain:

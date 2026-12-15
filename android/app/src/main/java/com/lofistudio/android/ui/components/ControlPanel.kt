@@ -337,6 +337,16 @@ fun ControlPanel(
                             FloatParamSlider("胶片灰尘 / 杂点 Film Dust", params.filmDust, 0.00f..1.00f, "%.2f") { v ->
                                 onUpdateParams(120L) { it.copy(filmDust = v) }
                             }
+
+                            // Film Scratches (vertical drifting continuous/dashed scratches & curved filaments)
+                            FloatParamSlider("胶片划痕 Film Scratches", params.filmScratch, 0.00f..1.00f, "%.2f") { v ->
+                                onUpdateParams(120L) { it.copy(filmScratch = v) }
+                            }
+
+                            // Brightness Flicker (vintage projector lamp/shutter exposure breathing)
+                            FloatParamSlider("亮度闪烁 Brightness Flicker", params.brightnessFlicker, 0.00f..1.00f, "%.2f") { v ->
+                                onUpdateParams(120L) { it.copy(brightnessFlicker = v) }
+                            }
                         }
                     }
                 }

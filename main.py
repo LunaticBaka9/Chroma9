@@ -2513,6 +2513,18 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             "每帧随机位置叠加轻微半透明软边缘深色尘粒与偶发细短毛絮，视频导出时逐帧随机闪现"
         )
 
+        # 7) 胶片划痕 (Film Scratches)
+        self._add_slider(
+            rl, "film_scratch", "胶片划痕 (Film Scratches)", 0.00, 1.00, 0.00, 0.01, "", 2,
+            "模拟老电影片门纵向贯通/断续漂移刮痕与细长卷曲丝线毛絮，按画面分辨率缩放"
+        )
+
+        # 8) 亮度闪烁 (Brightness Flicker)
+        self._add_slider(
+            rl, "brightness_flicker", "亮度闪烁 (Brightness Flicker)", 0.00, 1.00, 0.00, 0.01, "", 2,
+            "模拟老放映机光路与快门微弱波动带来的复古整体曝光呼吸感起伏"
+        )
+
         lay.addWidget(g_retro)
 
         # Group 6: 自定义自由文字与叠字 · Custom Text Overlay
@@ -3530,6 +3542,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             vhs_head_switch_enabled=self.chk_vhs_head.isChecked(),
             vhs_head_switch_intensity=self._sliders["vhs_head_switch_intensity"].value(),
             film_dust=self._sliders["film_dust"].value(),
+            film_scratch=self._sliders["film_scratch"].value(),
+            brightness_flicker=self._sliders["brightness_flicker"].value(),
             custom_text_enabled=self.chk_custom_text.isChecked(),
             custom_text_content=self.edit_custom_text.text(),
             custom_text_position=str(self.cmb_custom_text_pos.currentData() or "bottom_left"),
@@ -3576,6 +3590,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             "light_leak_intensity": p.light_leak_intensity,
             "vhs_head_switch_intensity": p.vhs_head_switch_intensity,
             "film_dust": p.film_dust,
+            "film_scratch": p.film_scratch,
+            "brightness_flicker": p.brightness_flicker,
             "custom_text_size": float(p.custom_text_size),
             "custom_text_offset_x": float(p.custom_text_offset_x),
             "custom_text_offset_y": float(p.custom_text_offset_y),

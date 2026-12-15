@@ -54,6 +54,8 @@ data class FilterParams(
     val vhsHeadSwitchEnabled: Boolean = false,
     val vhsHeadSwitchIntensity: Float = 0.55f, // 0.00 .. 1.00
     val filmDust: Float = 0.0f,                // 0.00 .. 1.00 (projector specks & lint hair)
+    val filmScratch: Float = 0.0f,             // 0.00 .. 1.00 (vertical drifting scratches & curved filaments)
+    val brightnessFlicker: Float = 0.0f,       // 0.00 .. 1.00 (vintage projector lamp/shutter breathing)
 
     // --- 自定义自由文字层 (Custom Free Text) ---
     val customTextEnabled: Boolean = false,
@@ -99,6 +101,8 @@ data class FilterParams(
         lightLeakIntensity = lightLeakIntensity.coerceIn(0.0f, 1.0f),
         vhsHeadSwitchIntensity = vhsHeadSwitchIntensity.coerceIn(0.0f, 1.0f),
         filmDust = filmDust.coerceIn(0.0f, 1.0f),
+        filmScratch = filmScratch.coerceIn(0.0f, 1.0f),
+        brightnessFlicker = brightnessFlicker.coerceIn(0.0f, 1.0f),
         customTextPosition = if (customTextPosition in VALID_POSITIONS) customTextPosition else "bottom_left",
         customTextOffsetX = customTextOffsetX.coerceIn(-400, 400),
         customTextOffsetY = customTextOffsetY.coerceIn(-400, 400),
@@ -162,6 +166,8 @@ data class FilterParams(
         put("vhs_head_switch_enabled", vhsHeadSwitchEnabled)
         put("vhs_head_switch_intensity", vhsHeadSwitchIntensity.toDouble())
         put("film_dust", filmDust.toDouble())
+        put("film_scratch", filmScratch.toDouble())
+        put("brightness_flicker", brightnessFlicker.toDouble())
         put("custom_text_enabled", customTextEnabled)
         put("custom_text_content", customTextContent)
         put("custom_text_position", customTextPosition)

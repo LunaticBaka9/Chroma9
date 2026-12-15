@@ -349,12 +349,25 @@ object LoFiBitmapEngine {
         isVideoExport: Boolean,
         activeOut: MutableList<String>? = null
     ) {
+        val timeMs = videoTimeSec?.let { (it * 1000f).roundToLong() } ?: 0L
+
+        // 10a. Vintage Projector Brightness Flicker (restrained smooth exposure breathing per frame)
+        if (p.brightnessFlicker > 0.005f) {
+            drawBrightnessFlicker(canvas, w, h, p.brightnessFlicker, frameIndex, videoTimeSec)
+            activeOut?.add("Flicker(${"%.2f".format(p.brightnessFlicker)})")
+        }
+
         // 10b. Procedural Film Dust / Projector Specks & Fine Lint Hair (AFTER all blurs, tmix & vignette)
         if (p.filmDust > 0.005f) {
-            val timeMs = videoTimeSec?.let { (it * 1000f).roundToLong() } ?: 0L
             val dustSeed = mixFrameSeed(frameIndex, timeMs)
             drawFilmDust(canvas, w, h, p.filmDust, dustSeed)
             activeOut?.add("FilmDust(${"%.2f".format(p.filmDust)})")
+        }
+
+        // 10c. Film Scratches (vertical drifting continuous/dashed gate scratches & curled fine filaments)
+        if (p.filmScratch > 0.005f) {
+            drawFilmScratches(canvas, w, h, p.filmScratch, frameIndex, timeMs)
+            activeOut?.add("FilmScratch(${"%.2f".format(p.filmScratch)})")
         }
 
         // 11. Custom Free Text Layer (desktop-aligned 4.5% / 5% margins + 1080p normalized font size)
@@ -466,6 +479,174 @@ object LoFiBitmapEngine {
                 path.quadTo(mx, my, x2, y2)
                 canvas.drawPath(path, hairPaint)
             }
+        }
+    }
+
+    /**
+     * Restrained projector lamp/shutter exposure breathing aligned with desktop multi-harmonic curve.
+     */
+    private fun drawBrightnessFlicker(
+        canvas: Canvas,
+        w: Int,
+        h: Int,
+        intensity: Float,
+        frameIndex: Int,
+        videoTimeSec: Float?
+    ) {
+        val k = intensity.coerceIn(0f, 1f)
+        val tSec = videoTimeSec?.toDouble() ?: 0.08
+        val wave = 0.055 * sin(2.0 * PI * 3.1 * tSec) +
+            0.035 * sin(2.0 * PI * 7.3 * tSec + 1.1) +
+            0.022 * cos(2.0 * PI * 13.7 * tSec + 2.4)
+        val jitter = if (videoTimeSec != null) {
+            val jRng = Random(mixFrameSeed(frameIndex, (tSec * 1000.0).roundToLong()) xor 0x51A7L)
+            (jRng.nextDouble() - 0.5) * 0.024
+        } else {
+            0.0
+        }
+        val delta = ((wave + jitter) * k).toFloat().coerceIn(-0.16f, 0.16f)
+        val alpha = (abs(delta) * 255f * 1.45f).roundToInt().coerceIn(0, 62)
+        if (alpha <= 0) return
+
+        val paint = Paint().apply {
+            style = Paint.Style.FILL
+            color = if (delta >= 0f) {
+                Color.argb(alpha, 255, 250, 240)
+            } else {
+                Color.argb(alpha, 0, 0, 0)
+            }
+        }
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
+    }
+
+    /**
+     * Draws authentic aged-film vertical gate scratches (persistent drifting continuous & dashed lines,
+     * transient flashes) plus curled / S-curve fine filaments scaled proportionally to frame short edge.
+     */
+    private fun drawFilmScratches(
+        canvas: Canvas,
+        w: Int,
+        h: Int,
+        intensity: Float,
+        frameIndex: Int,
+        timeMs: Long
+    ) {
+        val k = intensity.coerceIn(0f, 1f)
+        val unit = (min(w, h) / 1000f).coerceAtLeast(0.45f)
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+
+        val scratchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        val path = Path()
+
+        // 1) Persistent multi-frame drifting vertical gate scratches (live ~6 frames, drift horizontally)
+        val trackCount = (1 + (k * 3.8f).roundToInt()).coerceIn(1, 5)
+        for (slot in 0 until trackCount) {
+            val burstLen = 5 + (slot % 3) * 2 // 5, 7, 9 frames per burst
+            val burstId = (frameIndex + slot * 3) / burstLen
+            val inBurst = (frameIndex + slot * 3) % burstLen
+            val burstRng = Random(mixFrameSeed(burstId * 17 + slot * 97, slot.toLong() * 313L))
+
+            // Randomly appear / disappear across bursts (first track mostly visible for immediate feedback)
+            val appearProb = if (slot == 0) 0.85f else (0.35f + 0.55f * k)
+            if (burstRng.nextFloat() > appearProb) continue
+
+            val baseX = (0.06f + burstRng.nextFloat() * 0.88f) * wf
+            val driftPerFrame = (burstRng.nextFloat() - 0.5f) * 9.0f * unit
+            val tiltPx = (burstRng.nextFloat() - 0.5f) * hf * 0.036f // slight organic angle (~±2°)
+            val isDashed = burstRng.nextFloat() < 0.48f
+            val baseStroke = ((1.25f + burstRng.nextFloat() * 1.95f) * unit * (0.75f + 0.35f * k)).coerceAtLeast(1.15f)
+
+            val frameRng = Random(mixFrameSeed(frameIndex + slot * 41, timeMs + slot * 19L))
+            val microJitter = (frameRng.nextFloat() - 0.5f) * 3.2f * unit
+            val xTop = baseX + driftPerFrame * inBurst + microJitter
+            val xBot = xTop + tiltPx
+
+            val alpha = ((92f + burstRng.nextFloat() * 115f) * (0.55f + 0.45f * k)).roundToInt().coerceIn(65, 228)
+            val shade = 12 + burstRng.nextInt(26)
+            scratchPaint.color = Color.argb(alpha, shade, shade - 1, shade - 2)
+            scratchPaint.strokeWidth = baseStroke
+
+            if (!isDashed) {
+                // Full-height continuous slightly wobbling vertical scratch
+                val segs = 6
+                path.reset()
+                path.moveTo(xTop, -hf * 0.02f)
+                for (s in 1..segs) {
+                    val frac = s.toFloat() / segs
+                    val yy = frac * hf * 1.02f
+                    val wob = (frameRng.nextFloat() - 0.5f) * 2.4f * unit
+                    val xx = xTop + (xBot - xTop) * frac + wob
+                    path.lineTo(xx, yy)
+                }
+                canvas.drawPath(path, scratchPaint)
+            } else {
+                // Broken / dashed vertical scratch segments
+                var yCur = burstRng.nextFloat() * hf * 0.18f
+                while (yCur < hf) {
+                    val segLen = hf * (0.10f + frameRng.nextFloat() * 0.24f)
+                    val yEnd = min(hf, yCur + segLen)
+                    val f1 = yCur / hf
+                    val f2 = yEnd / hf
+                    val wob1 = (frameRng.nextFloat() - 0.5f) * 2.0f * unit
+                    val wob2 = (frameRng.nextFloat() - 0.5f) * 2.0f * unit
+                    canvas.drawLine(
+                        xTop + (xBot - xTop) * f1 + wob1,
+                        yCur,
+                        xTop + (xBot - xTop) * f2 + wob2,
+                        yEnd,
+                        scratchPaint
+                    )
+                    yCur = yEnd + hf * (0.06f + frameRng.nextFloat() * 0.18f)
+                }
+            }
+        }
+
+        // 2) Transient single-frame short broken vertical micro-scratches
+        val flashRng = Random(mixFrameSeed(frameIndex, timeMs) xor 0x4F1BBCDCL)
+        val flashCount = (k * 3.5f).roundToInt()
+        for (i in 0 until flashCount) {
+            val x0 = (0.04f + flashRng.nextFloat() * 0.92f) * wf
+            val y0 = flashRng.nextFloat() * hf * 0.85f
+            val len = hf * (0.08f + flashRng.nextFloat() * 0.28f)
+            val dx = (flashRng.nextFloat() - 0.5f) * len * 0.06f
+            val alpha = ((80f + flashRng.nextFloat() * 110f) * (0.50f + 0.50f * k)).roundToInt().coerceIn(55, 210)
+            scratchPaint.color = Color.argb(alpha, 18, 16, 15)
+            scratchPaint.strokeWidth = ((1.0f + flashRng.nextFloat() * 1.4f) * unit).coerceAtLeast(1.0f)
+            canvas.drawLine(x0, y0, x0 + dx, (y0 + len).coerceAtMost(hf), scratchPaint)
+        }
+
+        // 3) Curled / S-curve fine filaments & hair-like threads (scaled to frame resolution)
+        val filCount = (1 + (k * 4.8f).roundToInt()).coerceAtLeast(if (k >= 0.08f) 1 else 0)
+        for (i in 0 until filCount) {
+            val x0 = (0.05f + flashRng.nextFloat() * 0.90f) * wf
+            val y0 = (0.05f + flashRng.nextFloat() * 0.90f) * hf
+            val len = (36f + flashRng.nextFloat() * 78f) * unit
+            val angle = flashRng.nextFloat() * (2.0 * PI)
+            val cosA = cos(angle).toFloat()
+            val sinA = sin(angle).toFloat()
+            val x3 = x0 + cosA * len
+            val y3 = y0 + sinA * len
+
+            // S-curve or deep C-curl control points
+            val bend1 = (flashRng.nextFloat() - 0.5f) * len * 1.15f
+            val bend2 = (flashRng.nextFloat() - 0.5f) * len * 1.15f
+            val cx1 = x0 + cosA * (len * 0.33f) - sinA * bend1
+            val cy1 = y0 + sinA * (len * 0.33f) + cosA * bend1
+            val cx2 = x0 + cosA * (len * 0.68f) - sinA * bend2
+            val cy2 = y0 + sinA * (len * 0.68f) + cosA * bend2
+
+            val alpha = ((118f + flashRng.nextFloat() * 110f) * (0.55f + 0.45f * k)).roundToInt().coerceIn(85, 232)
+            scratchPaint.color = Color.argb(alpha, 15, 13, 12)
+            scratchPaint.strokeWidth = ((1.15f + flashRng.nextFloat() * 1.25f) * unit).coerceAtLeast(1.15f)
+
+            path.reset()
+            path.moveTo(x0, y0)
+            path.cubicTo(cx1, cy1, cx2, cy2, x3, y3)
+            canvas.drawPath(path, scratchPaint)
         }
     }
 

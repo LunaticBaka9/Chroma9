@@ -291,6 +291,8 @@ class VideoExportEngineE2ETest {
 
             val seg1Params = Presets.BY_KEY.getValue("wong_kar_wai").params.copy(
                 filmDust = 0.45f,
+                filmScratch = 0.60f,
+                brightnessFlicker = 0.55f,
                 customTextEnabled = true,
                 customTextContent = "SEG1 · 王家卫港风",
                 customTextPosition = "top_left",
@@ -298,6 +300,8 @@ class VideoExportEngineE2ETest {
             )
             val seg2Params = Presets.BY_KEY.getValue("vlc_vintage").params.copy(
                 filmDust = 0.35f,
+                filmScratch = 0.45f,
+                brightnessFlicker = 0.40f,
                 crtEnabled = true,
                 crtSpacing = 3,
                 crtDepth = 0.25f,

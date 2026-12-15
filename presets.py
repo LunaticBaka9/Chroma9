@@ -67,6 +67,8 @@ class FilterParams:
     vhs_head_switch_intensity: float = 0.55  # 0.0 .. 1.0
 
     film_dust: float = 0.0                  # 0.0 .. 1.0 (projector specks & lint hair)
+    film_scratch: float = 0.0               # 0.0 .. 1.0 (vertical drifting scratches & curved filaments)
+    brightness_flicker: float = 0.0         # 0.0 .. 1.0 (vintage projector lamp/shutter exposure breathing)
 
     # --- 自定义文字与复古 OSD (Custom Text & Retro OSD) ---
     custom_text_enabled: bool = False
@@ -136,6 +138,8 @@ class FilterParams:
             vhs_head_switch_enabled=bool(self.vhs_head_switch_enabled),
             vhs_head_switch_intensity=_clamp(float(self.vhs_head_switch_intensity), 0.0, 1.0),
             film_dust=_clamp(float(self.film_dust), 0.0, 1.0),
+            film_scratch=_clamp(float(self.film_scratch), 0.0, 1.0),
+            brightness_flicker=_clamp(float(self.brightness_flicker), 0.0, 1.0),
             custom_text_enabled=bool(self.custom_text_enabled),
             custom_text_content=str(self.custom_text_content or ""),
             custom_text_position=self.custom_text_position if self.custom_text_position in valid_pos else "bottom_left",
