@@ -70,15 +70,13 @@ fun ControlPanel(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(LoFiColors.BgSurface)
+            .background(Color.Transparent)
     ) {
         // 1. Quick Preset Bar
         LazyRow(
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(LoFiColors.BgSurface)
+            modifier = Modifier.fillMaxWidth()
         ) {
             items(Presets.BUILTIN, key = { it.key }) { preset ->
                 val isSelected = activePresetKey == preset.key
@@ -333,6 +331,11 @@ fun ControlPanel(
                                 FloatParamSlider("磁带扰动强度", params.vhsHeadSwitchIntensity, 0.00f..1.00f, "%.2f") { v ->
                                     onUpdateParams(120L) { it.copy(vhsHeadSwitchIntensity = v) }
                                 }
+                            }
+
+                            // Film Dust / Projector Specks & Lint Hair
+                            FloatParamSlider("胶片灰尘 / 杂点 Film Dust", params.filmDust, 0.00f..1.00f, "%.2f") { v ->
+                                onUpdateParams(120L) { it.copy(filmDust = v) }
                             }
                         }
                     }

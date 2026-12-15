@@ -38,6 +38,7 @@ object Presets {
                 caV = 0,
                 grainStrength = 6,
                 vignetteAngle = FilterParams.PI_OVER_4,
+                filmDust = 0.14f,
                 fpsMode = "24"
             )
         ),
@@ -62,6 +63,7 @@ object Presets {
                 bloomThreshold = 210,
                 bloomSigma = 10.0f,
                 grainStrength = 4,
+                filmDust = 0.20f,
                 fpsMode = "original"
             )
         ),
@@ -100,6 +102,17 @@ object Presets {
     )
 
     val BY_KEY: Map<String, PresetTemplate> = BUILTIN.associateBy { it.key }
+
+    fun colorArgbForPreset(key: String?): Long = when (key) {
+        "wong_kar_wai" -> 0xFFD97736L
+        "vlc_vintage" -> 0xFF3B82C4L
+        "jp_cold_film" -> 0xFF2E9E89L
+        "neutral" -> 0xFF4E5869L
+        else -> 0xFF7E5BEFL
+    }
+
+    fun shortLabelForPreset(key: String?): String =
+        key?.let { BY_KEY[it]?.shortLabel } ?: "自定义"
 
     val QUICK_TEXT_TEMPLATES: List<Pair<String, String>> = listOf(
         "片名角标" to "深夜散步 · VOL.01",

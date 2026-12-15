@@ -145,6 +145,7 @@ object MediaStoreExporter {
                     inputUri = item.uri,
                     params = item.params,
                     outputCacheFile = cacheFile,
+                    segments = if (item.segmentedMode && item.segments.isNotEmpty()) item.segments else null,
                     onProgress = onProgress
                 )
                 onProgress(0.98f, "正在写入相册 (Movies/LoFiStudio)...")

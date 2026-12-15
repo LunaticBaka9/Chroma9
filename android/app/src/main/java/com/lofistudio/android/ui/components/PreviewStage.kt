@@ -66,6 +66,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -126,6 +127,9 @@ fun PreviewStage(
     onImportClick: () -> Unit,
     onLoadDemoClick: () -> Unit,
     onOpenFullscreen: () -> Unit,
+    bottomContentPadding: Dp = 0.dp,
+    endContentPadding: Dp = 0.dp,
+    showVideoScrubber: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     var zoom by remember(activeItem?.id) { mutableFloatStateOf(1f) }
@@ -133,102 +137,21 @@ fun PreviewStage(
     var panY by remember(activeItem?.id) { mutableFloatStateOf(0f) }
     var splitRatio by remember(activeItem?.id) { mutableFloatStateOf(0.5f) }
 
-    Column(
+    Box(
         modifier = modifier
-            .fillMaxWidth()
-            .background(LoFiColors.BgRoot)
+            .fillMaxSize()
+            .background(Color(0xFF070A0E))
+            .clipToBounds()
     ) {
-        // Preview toolbar: horizontally scrollable mode pills + compact badge + fullscreen icon
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(LoFiColors.BgSurface.copy(alpha = 0.85f))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                CompareMode.entries.forEach { mode ->
-                    val active = compareMode == mode && !bypassEnabled
-                    ModePill(
-                        label = mode.label,
-                        active = active,
-                        activeColor = LoFiColors.AccentTeal,
-                        onClick = { onCompareModeChange(mode) }
-                    )
-                }
-                ModePill(
-                    label = "基准直出",
-                    active = bypassEnabled,
-                    activeColor = LoFiColors.AccentAmber,
-                    onClick = onToggleBypass
-                )
-            }
-
-            if (zoom > 1.02f) {
-                Surface(
-                    onClick = { zoom = 1f; panX = 0f; panY = 0f },
-                    shape = RoundedCornerShape(8.dp),
-                    color = LoFiColors.BgElevated
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CenterFocusStrong,
-                            contentDescription = "重置缩放",
-                            tint = LoFiColors.AccentTeal,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(Modifier.width(3.dp))
-                        Text("${(zoom * 100).roundToInt()}%", color = LoFiColors.TextPrimary, fontSize = 10.sp)
-                    }
-                }
-            }
-
-            Text(
-                text = if (bypassEnabled) "已旁路" else renderBadgeText,
-                color = if (bypassEnabled) LoFiColors.AccentAmber else LoFiColors.TextSecondary,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            if (originalBitmap != null) {
-                Surface(
-                    onClick = onOpenFullscreen,
-                    shape = RoundedCornerShape(8.dp),
-                    color = LoFiColors.BgCard,
-                    border = BorderStroke(1.dp, LoFiColors.Border)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Fullscreen,
-                            contentDescription = "全屏预览",
-                            tint = LoFiColors.AccentTeal,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Main preview canvas
+        // Main preview canvas (fills full backdrop while keeping image centered in unobstructed viewport)
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(Color(0xFF0A0C0F))
+                .fillMaxSize()
+                .padding(
+                    top = 46.dp,
+                    bottom = bottomContentPadding,
+                    end = endContentPadding
+                )
                 .clipToBounds(),
             contentAlignment = Alignment.Center
         ) {
@@ -263,12 +186,114 @@ fun PreviewStage(
             }
         }
 
-        // Video timeline scrubber (only visible when active item is a video)
-        if (activeItem != null && activeItem.isVideo && activeItem.durationMs > 0L) {
-            VideoScrubberRow(
-                activeItem = activeItem,
-                onSeekVideo = onSeekVideo
-            )
+        // Floating translucent top mode pill bar
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xCC121721),
+            border = BorderStroke(1.dp, LoFiColors.Border.copy(alpha = 0.8f)),
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 8.dp + endContentPadding, top = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CompareMode.entries.forEach { mode ->
+                        val active = compareMode == mode && !bypassEnabled
+                        ModePill(
+                            label = mode.label,
+                            active = active,
+                            activeColor = LoFiColors.AccentTeal,
+                            onClick = { onCompareModeChange(mode) }
+                        )
+                    }
+                    ModePill(
+                        label = "基准直出",
+                        active = bypassEnabled,
+                        activeColor = LoFiColors.AccentAmber,
+                        onClick = onToggleBypass
+                    )
+                }
+
+                if (zoom > 1.02f) {
+                    Surface(
+                        onClick = { zoom = 1f; panX = 0f; panY = 0f },
+                        shape = RoundedCornerShape(8.dp),
+                        color = LoFiColors.BgElevated
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CenterFocusStrong,
+                                contentDescription = "重置缩放",
+                                tint = LoFiColors.AccentTeal,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("${(zoom * 100).roundToInt()}%", color = LoFiColors.TextPrimary, fontSize = 10.sp)
+                        }
+                    }
+                }
+
+                Text(
+                    text = if (bypassEnabled) "已旁路" else renderBadgeText,
+                    color = if (bypassEnabled) LoFiColors.AccentAmber else LoFiColors.TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (originalBitmap != null) {
+                    Surface(
+                        onClick = onOpenFullscreen,
+                        shape = RoundedCornerShape(8.dp),
+                        color = LoFiColors.BgCard,
+                        border = BorderStroke(1.dp, LoFiColors.Border)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Fullscreen,
+                                contentDescription = "全屏预览",
+                                tint = LoFiColors.AccentTeal,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional inline video scrubber (disabled when StudioScreen hosts PremiereTimelineTrack)
+        if (showVideoScrubber && activeItem != null && activeItem.isVideo && activeItem.durationMs > 0L) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(bottom = bottomContentPadding)
+            ) {
+                VideoScrubberRow(
+                    activeItem = activeItem,
+                    onSeekVideo = onSeekVideo
+                )
+            }
         }
     }
 }

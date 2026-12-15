@@ -11,6 +11,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import com.lofistudio.android.model.FilterParams
+import com.lofistudio.android.model.TimelineSegment
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -30,9 +31,11 @@ object VideoExportEngine {
         inputUri: Uri,
         params: FilterParams,
         outputCacheFile: File,
+        segments: List<TimelineSegment>? = null,
         onProgress: (Float, String) -> Unit
     ) {
         val p = params.clamped()
+        val activeSegments = segments?.takeIf { it.isNotEmpty() }?.sortedBy { it.startMs }
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(context, inputUri)
@@ -71,14 +74,17 @@ object VideoExportEngine {
                 sourceAudioTrack = -1
             }
 
+            val anyStepPrint = if (activeSegments != null) {
+                activeSegments.any { it.params.stepPrintEnabled }
+            } else {
+                p.stepPrintEnabled
+            }
             val outFps = when {
                 p.fpsMode == "24" -> 24
                 p.fpsMode == "18" -> 18
-                p.stepPrintEnabled -> 24
+                anyStepPrint -> 24
                 else -> detectedSrcFps
             }
-            val sampleFps = if (p.stepPrintEnabled) p.stepFps.coerceIn(10, 24) else outFps
-            val tmixWeights = if (p.stepPrintEnabled) p.parsedTmixWeights() else floatArrayOf(1f)
             val frameRing = ArrayDeque<IntArray>()
 
             val durationSec = (durMs / 1000.0).coerceAtLeast(0.5)
@@ -103,6 +109,7 @@ object VideoExportEngine {
 
             val bufferInfo = MediaCodec.BufferInfo()
             var lastSampleIdx = -1
+            var lastSegmentKey: String? = null
             var cachedBlendedBitmap: Bitmap? = null
             var writtenVideoFrames = 0L
             val frameDurationUs = 1_000_000L / outFps.toLong()
@@ -149,11 +156,28 @@ object VideoExportEngine {
                 for (outIdx in 0 until totalOutFrames) {
                     currentCoroutineContext().ensureActive()
                     val tSec = outIdx.toDouble() / outFps.toDouble()
-                    val sampleIdx = (tSec * sampleFps).toInt()
+                    val tMs = (tSec * 1000.0).toLong()
+
+                    val hitSeg = activeSegments?.let { TimelineSegment.resolveAt(it, tMs) }
+                    val segKey = if (activeSegments != null) (hitSeg?.id ?: "__gap__") else "__global__"
+                    val frameParams = if (activeSegments != null) {
+                        hitSeg?.params?.clamped() ?: FilterParams()
+                    } else {
+                        p
+                    }
+                    if (segKey != lastSegmentKey) {
+                        lastSegmentKey = segKey
+                        frameRing.clear()
+                        lastSampleIdx = -1
+                    }
+
+                    val segSampleFps = if (frameParams.stepPrintEnabled) frameParams.stepFps.coerceIn(10, 24) else outFps
+                    val segTmixWeights = if (frameParams.stepPrintEnabled) frameParams.parsedTmixWeights() else floatArrayOf(1f)
+                    val sampleIdx = (tSec * segSampleFps).toInt()
 
                     if (sampleIdx != lastSampleIdx || cachedBlendedBitmap == null) {
                         lastSampleIdx = sampleIdx
-                        val sampleUs = ((sampleIdx.toDouble() / sampleFps.toDouble()) * 1_000_000.0)
+                        val sampleUs = ((sampleIdx.toDouble() / segSampleFps.toDouble()) * 1_000_000.0)
                             .toLong()
                             .coerceIn(0L, max(0L, durMs * 1000L - 1000L))
                         val rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -172,19 +196,19 @@ object VideoExportEngine {
                             } else {
                                 rawFrame
                             }
-                            val frameToGrade = if (p.stepPrintEnabled && tmixWeights.size > 1) {
+                            val frameToGrade = if (frameParams.stepPrintEnabled && segTmixWeights.size > 1) {
                                 val pix = IntArray(outW * outH)
                                 fitted.getPixels(pix, 0, outW, 0, 0, outW, outH)
                                 fitted.recycle()
                                 frameRing.addLast(pix)
-                                while (frameRing.size > tmixWeights.size) frameRing.removeFirst()
-                                blendTmix(frameRing, tmixWeights, outW, outH)
+                                while (frameRing.size > segTmixWeights.size) frameRing.removeFirst()
+                                blendTmix(frameRing, segTmixWeights, outW, outH)
                             } else {
                                 fitted
                             }
                             val rendered = LoFiBitmapEngine.render(
                                 source = frameToGrade,
-                                rawParams = p,
+                                rawParams = frameParams,
                                 srcFullWidth = srcW,
                                 srcFullHeight = srcH,
                                 frameIndex = outIdx,

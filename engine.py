@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 import ffmpeg_manager
-from presets import FilterParams
+from presets import FilterParams, TimelineSegment
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv"}
@@ -354,6 +354,11 @@ def build_filter_graph(
     render_w: int | None = None,
     render_h: int | None = None,
     for_export: bool = False,
+    input_pad: str = "[0:v]",
+    output_pad: str = "[vout]",
+    pad_prefix: str = "",
+    force_output_fps: int | None = None,
+    seed_offset: int = 0,
 ) -> FilterGraphResult:
     """
     Build a guaranteed-valid FFmpeg filter chain from FilterParams.
@@ -606,7 +611,10 @@ def build_filter_graph(
 
     # 6. Video export output FPS & even dimension / pixel format safety
     if for_export and is_video:
-        if p.fps_mode in ("24", "18"):
+        if force_output_fps is not None:
+            post_nodes.append(f"fps={int(force_output_fps)}")
+            active_names.append(f"{int(force_output_fps)}fps")
+        elif p.fps_mode in ("24", "18"):
             post_nodes.append(f"fps={p.fps_mode}")
             active_names.append(f"{p.fps_mode}fps")
         elif p.step_print_enabled:
@@ -614,53 +622,211 @@ def build_filter_graph(
             post_nodes.append("fps=24")
             active_names.append("24fps")
         if not already_scaled_even:
-            post_nodes.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
-        post_nodes.append("format=yuv420p")
+            post_nodes.append(f"scale={target_w}:{target_h}")
+        post_nodes.append("setsar=1,format=yuv420p")
 
-    # 3c. Combine with optional Halation / Bloom branch (between pre_nodes and post_nodes)
+    # 3c & 4g. Combine optional Halation/Bloom branch and optional Film Dust/Specks branch
     use_bloom = p.bloom_opacity > 0.005
-    if use_bloom:
-        active_names.insert(min(len(active_names), len(pre_nodes)), "Bloom")
-        t = max(1, min(254, int(p.bloom_threshold)))
-        denom = 255 - t
-        eff_sigma = max(0.5, p.bloom_sigma * scale_ratio)
+    use_dust = p.film_dust > 0.005
 
+    if use_bloom or use_dust:
         parts: list[str] = []
+        cur_pad = input_pad
         pre_chain = ",".join(pre_nodes)
-        if pre_chain:
-            parts.append(f"[0:v]{pre_chain},format=gbrp,split=2[base][hi]")
-        else:
-            parts.append("[0:v]format=gbrp,split=2[base][hi]")
 
-        expr = f"if(gt(val,{t}),(val-{t})*255/{denom},0)"
-        parts.append(
-            f"[hi]lutrgb=r='{expr}':g='{expr}':b='{expr}',gblur=sigma={eff_sigma:.2f}[glow]"
-        )
+        if use_bloom:
+            active_names.insert(min(len(active_names), len(pre_nodes)), "Bloom")
+            t = max(1, min(254, int(p.bloom_threshold)))
+            denom = 255 - t
+            eff_sigma = max(0.5, p.bloom_sigma * scale_ratio)
+            base_p = f"[{pad_prefix}b_base]"
+            hi_p = f"[{pad_prefix}b_hi]"
+            glow_p = f"[{pad_prefix}b_glow]"
+            blended_p = f"[{pad_prefix}b_out]"
+            if pre_chain:
+                parts.append(f"{cur_pad}{pre_chain},format=gbrp,split=2{base_p}{hi_p}")
+            else:
+                parts.append(f"{cur_pad}format=gbrp,split=2{base_p}{hi_p}")
+            expr = f"if(gt(val,{t}),(val-{t})*255/{denom},0)"
+            parts.append(f"{hi_p}lutrgb=r='{expr}':g='{expr}':b='{expr}',gblur=sigma={eff_sigma:.2f}{glow_p}")
+            parts.append(f"{base_p}{glow_p}blend=all_mode=screen:all_opacity={p.bloom_opacity:.3f}{blended_p}")
+            cur_pad = blended_p
+        elif pre_chain:
+            pre_out = f"[{pad_prefix}pre_out]"
+            parts.append(f"{cur_pad}{pre_chain}{pre_out}")
+            cur_pad = pre_out
+
+        if use_dust:
+            k = p.film_dust
+            active_names.append(f"FilmDust({k:.2f})")
+            th = int(round(34 + 20 * k))
+            dust_op = round(0.32 + 0.58 * k, 3)
+            n_flags = "t+u" if (is_video and for_export) else "u"
+            s1 = 17 + (seed_offset * 31) % 997
+            s2 = 73 + (seed_offset * 53) % 997
+            dbase = f"[{pad_prefix}d_base]"
+            dsrc = f"[{pad_prefix}d_src]"
+            dn1 = f"[{pad_prefix}d_n1]"
+            dn2 = f"[{pad_prefix}d_n2]"
+            dm1 = f"[{pad_prefix}d_m1]"
+            dm2 = f"[{pad_prefix}d_m2]"
+            dsp = f"[{pad_prefix}d_sp]"
+            dhr = f"[{pad_prefix}d_hr]"
+            dsp2 = f"[{pad_prefix}d_sp2]"
+            dhr2 = f"[{pad_prefix}d_hr2]"
+            dsmall = f"[{pad_prefix}d_sm]"
+            dfull = f"[{pad_prefix}d_full]"
+            dbref = f"[{pad_prefix}d_bref]"
+            dbrgb = f"[{pad_prefix}d_brgb]"
+            dout = f"[{pad_prefix}d_out]"
+
+            parts.append(f"{cur_pad}split=2{dbase}{dsrc}")
+            parts.append(
+                f"{dsrc}scale=280:160:flags=fast_bilinear,format=yuv420p,"
+                f"lutyuv=y=128:u=128:v=128,split=2{dn1}{dn2}"
+            )
+            parts.append(
+                f"{dn1}noise=c0s=100:c0f={n_flags}:c0_seed={s1},"
+                f"lutyuv=y='if(lt(val,{th}),0,255)':u=128:v=128{dm1}"
+            )
+            parts.append(
+                f"{dn2}noise=c0s=100:c0f={n_flags}:c0_seed={s2},"
+                f"lutyuv=y='if(lt(val,{th}),0,255)':u=128:v=128{dm2}"
+            )
+            parts.append(f"{dm1}{dm2}blend=all_mode=lighten,split=2{dsp}{dhr}")
+            parts.append(f"{dsp}gblur=sigma=0.65{dsp2}")
+            parts.append(f"{dhr}lutyuv=y='if(lt(val,100),0,255)':u=128:v=128,boxblur=lr=4:lp=1{dhr2}")
+            parts.append(
+                f"{dsp2}{dhr2}blend=all_mode=darken,"
+                f"lutyuv=y='clip((val-210)*255/45,0,255)':u=128:v=128,format=gbrp{dsmall}"
+            )
+            parts.append(f"{dsmall}{dbase}scale2ref=flags=bilinear{dfull}{dbref}")
+            parts.append(f"{dbref}format=gbrp{dbrgb}")
+            parts.append(f"{dbrgb}{dfull}blend=all_mode=multiply:all_opacity={dust_op:.3f}{dout}")
+            cur_pad = dout
 
         post_chain = ",".join(post_nodes)
         if post_chain:
-            parts.append(
-                f"[base][glow]blend=all_mode=screen:all_opacity={p.bloom_opacity:.3f},{post_chain}[vout]"
-            )
+            parts.append(f"{cur_pad}{post_chain}{output_pad}")
         else:
-            parts.append(
-                f"[base][glow]blend=all_mode=screen:all_opacity={p.bloom_opacity:.3f}[vout]"
-            )
+            parts.append(f"{cur_pad}null{output_pad}")
 
         return FilterGraphResult(
             use_complex=True,
             filter_spec=";".join(parts),
             active_nodes=active_names,
-            output_pad="[vout]",
+            output_pad=output_pad,
         )
 
-    # Pure linear -vf chain (no Bloom overhead)
+    # Pure linear chain (no Bloom/FilmDust split overhead)
     all_nodes = pre_nodes + post_nodes
+    if pad_prefix or input_pad != "[0:v]" or output_pad != "[vout]":
+        chain = ",".join(all_nodes) if all_nodes else "null"
+        return FilterGraphResult(
+            use_complex=True,
+            filter_spec=f"{input_pad}{chain}{output_pad}",
+            active_nodes=active_names,
+            output_pad=output_pad,
+        )
     return FilterGraphResult(
         use_complex=False,
         filter_spec=",".join(all_nodes),
         active_nodes=active_names,
         output_pad=None,
+    )
+
+
+def build_segmented_filter_graph(
+    segments: list[TimelineSegment],
+    media_info: MediaInfo,
+    base_params: FilterParams,
+    *,
+    clip_start: float = 0.0,
+    clip_duration: float | None = None,
+) -> FilterGraphResult:
+    """
+    Build a single-pass multi-segment FFmpeg -filter_complex graph covering [clip_start, clip_end].
+    Each segment applies its own FilterParams; uncovered gaps pass through neutral untouched video.
+    """
+    total_dur = max(0.2, float(media_info.duration or 0.0))
+    win_start = max(0.0, float(clip_start))
+    win_end = min(total_dur, win_start + clip_duration) if clip_duration else total_dur
+    if win_end <= win_start:
+        win_end = total_dur
+
+    win_start_ms = int(round(win_start * 1000.0))
+    win_end_ms = int(round(win_end * 1000.0))
+
+    ordered = sorted(
+        [s.normalized(int(round(total_dur * 1000.0))) for s in segments if s.end_ms > s.start_ms],
+        key=lambda seg: seg.start_ms,
+    )
+    slices: list[tuple[int, int, FilterParams, str]] = []
+    cursor = win_start_ms
+    for seg in ordered:
+        s_ms = max(win_start_ms, seg.start_ms)
+        e_ms = min(win_end_ms, seg.end_ms)
+        if e_ms <= s_ms:
+            continue
+        if s_ms > cursor:
+            slices.append((cursor, s_ms, FilterParams(fps_mode=base_params.fps_mode, crf=base_params.crf, audio_mode=base_params.audio_mode), "原片"))
+        slices.append((s_ms, e_ms, seg.params, seg.label))
+        cursor = max(cursor, e_ms)
+    if cursor < win_end_ms:
+        slices.append((cursor, win_end_ms, FilterParams(fps_mode=base_params.fps_mode, crf=base_params.crf, audio_mode=base_params.audio_mode), "原片"))
+
+    if not slices:
+        return build_filter_graph(
+            base_params,
+            media_info.width,
+            media_info.height,
+            is_video=True,
+            for_export=True,
+        )
+
+    if base_params.fps_mode == "18":
+        out_fps = 18
+    elif base_params.fps_mode == "24" or any(sl[2].step_print_enabled for sl in slices):
+        out_fps = 24
+    else:
+        out_fps = max(12, min(60, int(round(media_info.fps or 24.0))))
+
+    parts: list[str] = []
+    concat_inputs: list[str] = []
+    active_labels: list[str] = []
+
+    for idx, (s_ms, e_ms, seg_params, seg_lbl) in enumerate(slices):
+        rel_s = max(0.0, (s_ms - win_start_ms) / 1000.0)
+        rel_e = max(rel_s + 0.04, (e_ms - win_start_ms) / 1000.0)
+        in_pad = f"[seg{idx}_in]"
+        out_pad = f"[seg{idx}_out]"
+        parts.append(f"[0:v]trim=start={rel_s:.3f}:end={rel_e:.3f},setpts=PTS-STARTPTS{in_pad}")
+        sub_fg = build_filter_graph(
+            seg_params,
+            media_info.width,
+            media_info.height,
+            is_video=True,
+            for_export=True,
+            input_pad=in_pad,
+            output_pad=out_pad,
+            pad_prefix=f"s{idx}_",
+            force_output_fps=out_fps,
+            seed_offset=idx + 1,
+        )
+        parts.append(sub_fg.filter_spec)
+        concat_inputs.append(out_pad)
+        active_labels.append(f"{seg_lbl}({s_ms/1000:.1f}-{e_ms/1000:.1f}s)")
+
+    if len(concat_inputs) == 1:
+        parts.append(f"{concat_inputs[0]}null[vout]")
+    else:
+        parts.append(f"{''.join(concat_inputs)}concat=n={len(concat_inputs)}:v=1:a=0[vout]")
+
+    return FilterGraphResult(
+        use_complex=True,
+        filter_spec=";".join(parts),
+        active_nodes=[f"分段×{len(slices)}"] + active_labels[:4],
+        output_pad="[vout]",
     )
 
 
@@ -673,16 +839,26 @@ def build_ffmpeg_export_command(
     start_time: float | None = None,
     duration: float | None = None,
     fast_preview: bool = False,
+    segments: list[TimelineSegment] | None = None,
 ) -> list[str]:
     """Build the complete ffmpeg CLI command for image/video export or 3-sec preview clip."""
     p = params.clamped()
-    fg = build_filter_graph(
-        p,
-        media_info.width,
-        media_info.height,
-        is_video=media_info.is_video,
-        for_export=True,
-    )
+    if media_info.is_video and segments:
+        fg = build_segmented_filter_graph(
+            segments,
+            media_info,
+            p,
+            clip_start=start_time or 0.0,
+            clip_duration=duration,
+        )
+    else:
+        fg = build_filter_graph(
+            p,
+            media_info.width,
+            media_info.height,
+            is_video=media_info.is_video,
+            for_export=True,
+        )
 
     cmd: list[str] = [ffmpeg_manager.get_ffmpeg_bin(), "-y", "-hide_banner"]
 

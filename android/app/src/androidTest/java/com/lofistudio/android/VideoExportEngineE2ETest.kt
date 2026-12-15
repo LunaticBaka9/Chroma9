@@ -15,6 +15,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.lofistudio.android.engine.MediaStoreExporter
 import com.lofistudio.android.model.MediaItemState
 import com.lofistudio.android.model.Presets
+import com.lofistudio.android.model.TimelineSegment
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -272,6 +273,129 @@ class VideoExportEngineE2ETest {
                 assertTrue("Expected ~72 frames for 4s@18fps, got $videoSamples", videoSamples in 64..80)
             } finally {
                 extractor.release()
+            }
+        } finally {
+            runCatching { ctx.contentResolver.delete(inputUri, null, null) }
+        }
+    }
+
+    @Test
+    fun exportSegmentedMultiPresetWithFilmDustAndAudio(): Unit = runBlocking {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val inputUri = prepareMediaStoreContentUri()
+
+        try {
+            val probed = MediaStoreExporter.probeUri(ctx, inputUri)
+            val durMs = probed.durationMs.coerceAtLeast(3000L)
+            val splitMs = durMs / 2L
+
+            val seg1Params = Presets.BY_KEY.getValue("wong_kar_wai").params.copy(
+                filmDust = 0.45f,
+                customTextEnabled = true,
+                customTextContent = "SEG1 · 王家卫港风",
+                customTextPosition = "top_left",
+                customTextSize = 44
+            )
+            val seg2Params = Presets.BY_KEY.getValue("vlc_vintage").params.copy(
+                filmDust = 0.35f,
+                crtEnabled = true,
+                crtSpacing = 3,
+                crtDepth = 0.25f,
+                dateStampEnabled = true,
+                dateStampText = "'26  12  15",
+                customTextEnabled = true,
+                customTextContent = "SEG2 · VLC 回放",
+                customTextPosition = "bottom_left",
+                customTextSize = 44
+            )
+            val seg1 = TimelineSegment(
+                id = "seg-1",
+                startMs = 0L,
+                endMs = splitMs,
+                params = seg1Params,
+                presetKey = "wong_kar_wai",
+                label = "王家卫港风",
+                colorArgb = Presets.colorArgbForPreset("wong_kar_wai")
+            )
+            val seg2 = TimelineSegment(
+                id = "seg-2",
+                startMs = splitMs,
+                endMs = durMs,
+                params = seg2Params,
+                presetKey = "vlc_vintage",
+                label = "VLC 老片",
+                colorArgb = Presets.colorArgbForPreset("vlc_vintage")
+            )
+
+            val item = MediaItemState(
+                id = UUID.randomUUID().toString(),
+                uri = inputUri,
+                displayName = "chroma9_e2e_segmented.mp4",
+                isVideo = true,
+                width = probed.width,
+                height = probed.height,
+                durationMs = durMs,
+                params = seg1Params,
+                baselineParams = seg1Params,
+                presetKey = "wong_kar_wai",
+                segmentedMode = true,
+                segments = listOf(seg1, seg2),
+                selectedSegmentId = seg1.id
+            )
+
+            val t0 = System.currentTimeMillis()
+            val result = MediaStoreExporter.exportMediaItem(ctx, item) { _, _ -> }
+            val elapsedMs = System.currentTimeMillis() - t0
+            assertTrue("Segmented video export failed: ${result.exceptionOrNull()}", result.isSuccess)
+            val outName = result.getOrThrow()
+            Log.i(TAG, "Exported segmented $outName in ${elapsedMs}ms")
+
+            val outUri = queryExportedMovieUri(ctx, outName)
+            assertNotNull("Segmented output not found in MediaStore: $outName", outUri)
+
+            // Verify both tracks, monotonic PTS, and visually distinct frames across segments
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(ctx, outUri!!, null)
+                var videoTrack = -1
+                var audioTrack = -1
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("video/")) videoTrack = i
+                    if (mime.startsWith("audio/")) audioTrack = i
+                }
+                assertTrue("Segmented output missing video track", videoTrack >= 0)
+                assertTrue("Segmented output missing audio track", audioTrack >= 0)
+
+                extractor.selectTrack(videoTrack)
+                var prevPts = -1L
+                var videoSamples = 0
+                while (true) {
+                    val pts = extractor.sampleTime
+                    if (pts < 0L) break
+                    assertTrue("Non-monotonic segmented video PTS: prev=$prevPts curr=$pts", pts >= prevPts)
+                    prevPts = pts
+                    videoSamples++
+                    if (!extractor.advance()) break
+                }
+                Log.i(TAG, "Segmented output verified: $videoSamples video frames, lastPts=${prevPts}us")
+                assertTrue("Expected >= 70 video frames, got $videoSamples", videoSamples >= 70)
+            } finally {
+                extractor.release()
+            }
+
+            // Decode frames from Segment 1 (0.8s) and Segment 2 (3.0s) to verify both render cleanly
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(ctx, outUri!!)
+                val f1 = retriever.getFrameAtTime(800_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val f2 = retriever.getFrameAtTime(3_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                assertNotNull("Failed to decode Segment 1 frame", f1)
+                assertNotNull("Failed to decode Segment 2 frame", f2)
+                f1?.recycle()
+                f2?.recycle()
+            } finally {
+                retriever.release()
             }
         } finally {
             runCatching { ctx.contentResolver.delete(inputUri, null, null) }

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, fields
+import uuid
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,8 @@ class FilterParams:
 
     vhs_head_switch_enabled: bool = False
     vhs_head_switch_intensity: float = 0.55  # 0.0 .. 1.0
+
+    film_dust: float = 0.0                  # 0.0 .. 1.0 (projector specks & lint hair)
 
     # --- 自定义文字与复古 OSD (Custom Text & Retro OSD) ---
     custom_text_enabled: bool = False
@@ -132,6 +135,7 @@ class FilterParams:
             date_stamp_text=date_str,
             vhs_head_switch_enabled=bool(self.vhs_head_switch_enabled),
             vhs_head_switch_intensity=_clamp(float(self.vhs_head_switch_intensity), 0.0, 1.0),
+            film_dust=_clamp(float(self.film_dust), 0.0, 1.0),
             custom_text_enabled=bool(self.custom_text_enabled),
             custom_text_content=str(self.custom_text_content or ""),
             custom_text_position=self.custom_text_position if self.custom_text_position in valid_pos else "bottom_left",
@@ -341,6 +345,7 @@ BUILTIN_PRESETS: list[PresetTemplate] = [
             crt_enabled=False,
             light_leak_enabled=False,
             date_stamp_enabled=False,
+            film_dust=0.14,
             fps_mode="24",
             crf=21,
             audio_mode="copy",
@@ -377,6 +382,7 @@ BUILTIN_PRESETS: list[PresetTemplate] = [
             crt_enabled=False,
             light_leak_enabled=False,
             date_stamp_enabled=False,
+            film_dust=0.20,
             fps_mode="original",
             crf=23,
             audio_mode="copy",
@@ -385,6 +391,68 @@ BUILTIN_PRESETS: list[PresetTemplate] = [
 ]
 
 PRESET_BY_KEY: dict[str, PresetTemplate] = {p.key: p for p in BUILTIN_PRESETS}
+
+PRESET_COLOR_MAP: dict[str, str] = {
+    "wong_kar_wai": "#D97736",
+    "vlc_vintage": "#3B82C4",
+    "jp_cold_film": "#2E9E89",
+    "night_walk_dv": "#5B6EE1",
+    "sunset_vintage": "#D95D67",
+    "low_res_retro": "#A86CD9",
+    "neutral": "#4E5869",
+}
+
+
+def segment_color_for_preset(preset_key: str | None) -> str:
+    if preset_key and preset_key in PRESET_COLOR_MAP:
+        return PRESET_COLOR_MAP[preset_key]
+    return "#7E5BEF"
+
+
+def segment_label_for_preset(preset_key: str | None) -> str:
+    if preset_key and preset_key in PRESET_BY_KEY:
+        return PRESET_BY_KEY[preset_key].short_label
+    return "自定义"
+
+
+@dataclass
+class TimelineSegment:
+    """A Premiere-style filter clip segment covering [start_ms, end_ms] on a video timeline."""
+
+    start_ms: int
+    end_ms: int
+    params: FilterParams = field(default_factory=FilterParams)
+    preset_key: str | None = "neutral"
+    label: str = "原片重置"
+    color_hex: str = "#4E5869"
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+    def normalized(self, max_duration_ms: int) -> "TimelineSegment":
+        s = max(0, min(int(self.start_ms), max_duration_ms))
+        e = max(s, min(int(self.end_ms), max_duration_ms))
+        return TimelineSegment(
+            id=self.id,
+            start_ms=s,
+            end_ms=e,
+            params=self.params.clamped(),
+            preset_key=self.preset_key,
+            label=self.label or segment_label_for_preset(self.preset_key),
+            color_hex=self.color_hex or segment_color_for_preset(self.preset_key),
+        )
+
+
+def resolve_segment_at(segments: list[TimelineSegment], timestamp_ms: int) -> TimelineSegment | None:
+    """Return the segment covering timestamp_ms (inclusive end only for exact final endpoint)."""
+    if not segments:
+        return None
+    ordered = sorted(segments, key=lambda seg: seg.start_ms)
+    for idx, seg in enumerate(ordered):
+        is_last = idx == len(ordered) - 1
+        if seg.start_ms <= timestamp_ms < seg.end_ms:
+            return seg
+        if is_last and timestamp_ms == seg.end_ms and seg.end_ms > seg.start_ms:
+            return seg
+    return None
 
 
 def save_preset_json(path: str | Path, params: FilterParams, name: str = "Custom Preset") -> None:

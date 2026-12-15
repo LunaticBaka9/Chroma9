@@ -11,6 +11,7 @@ import com.lofistudio.android.engine.MediaStoreExporter
 import com.lofistudio.android.model.FilterParams
 import com.lofistudio.android.model.MediaItemState
 import com.lofistudio.android.model.Presets
+import com.lofistudio.android.model.TimelineSegment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,10 +59,10 @@ data class StudioUiState(
         get() = mediaItems.firstOrNull { it.id == activeItemId }
 
     val activeParams: FilterParams
-        get() = activeItem?.params ?: globalTemplateParams
+        get() = activeItem?.activeEditParams ?: globalTemplateParams
 
     val activePresetKey: String?
-        get() = activeItem?.presetKey ?: globalTemplateKey
+        get() = activeItem?.activeEditPresetKey ?: globalTemplateKey
 }
 
 class StudioViewModel : ViewModel() {
@@ -247,32 +248,48 @@ class StudioViewModel : ViewModel() {
             st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == activeId) {
+                        val baseItemParams = item.activeEditParams
                         // Preserve user's custom text layer unless resetting to neutral
                         val nextParams = if (presetKey == "neutral") {
                             template.params
                         } else {
                             template.params.copy(
-                                customTextEnabled = item.params.customTextEnabled,
-                                customTextContent = item.params.customTextContent,
-                                customTextPosition = item.params.customTextPosition,
-                                customTextOffsetX = item.params.customTextOffsetX,
-                                customTextOffsetY = item.params.customTextOffsetY,
-                                customTextSize = item.params.customTextSize,
-                                customTextColor = item.params.customTextColor,
-                                customTextBorder = item.params.customTextBorder,
-                                customTextShadow = item.params.customTextShadow,
-                                customTextStart = item.params.customTextStart,
-                                customTextEnd = item.params.customTextEnd
+                                customTextEnabled = baseItemParams.customTextEnabled,
+                                customTextContent = baseItemParams.customTextContent,
+                                customTextPosition = baseItemParams.customTextPosition,
+                                customTextOffsetX = baseItemParams.customTextOffsetX,
+                                customTextOffsetY = baseItemParams.customTextOffsetY,
+                                customTextSize = baseItemParams.customTextSize,
+                                customTextColor = baseItemParams.customTextColor,
+                                customTextBorder = baseItemParams.customTextBorder,
+                                customTextShadow = baseItemParams.customTextShadow,
+                                customTextStart = baseItemParams.customTextStart,
+                                customTextEnd = baseItemParams.customTextEnd
                             )
                         }
-                        item.copy(
-                            params = nextParams,
-                            presetKey = template.key
-                        )
+                        if (item.isVideo && item.segmentedMode && item.selectedSegmentId != null) {
+                            item.copy(
+                                segments = item.segments.map { seg ->
+                                    if (seg.id == item.selectedSegmentId) {
+                                        seg.copy(
+                                            params = nextParams,
+                                            presetKey = template.key,
+                                            label = template.shortLabel,
+                                            colorArgb = Presets.colorArgbForPreset(template.key)
+                                        )
+                                    } else seg
+                                }
+                            )
+                        } else {
+                            item.copy(
+                                params = nextParams,
+                                presetKey = template.key
+                            )
+                        }
                     } else item
                 },
                 bypassEnabled = false,
-                statusMessage = "已为当前素材套用「${template.shortLabel}」"
+                statusMessage = "已套用「${template.shortLabel}」"
             )
         }
         schedulePreviewRender(debounceMs = 0L)
@@ -305,7 +322,22 @@ class StudioViewModel : ViewModel() {
             st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == activeId) {
-                        item.copy(params = transform(item.params).clamped())
+                        if (item.isVideo && item.segmentedMode && item.selectedSegmentId != null) {
+                            item.copy(
+                                segments = item.segments.map { seg ->
+                                    if (seg.id == item.selectedSegmentId) {
+                                        seg.copy(
+                                            params = transform(seg.params).clamped(),
+                                            presetKey = null,
+                                            label = "自定义",
+                                            colorArgb = Presets.colorArgbForPreset(null)
+                                        )
+                                    } else seg
+                                }
+                            )
+                        } else {
+                            item.copy(params = transform(item.params).clamped())
+                        }
                     } else item
                 }
             )
@@ -354,11 +386,239 @@ class StudioViewModel : ViewModel() {
         _uiState.update { st ->
             st.copy(
                 mediaItems = st.mediaItems.map { item ->
-                    if (item.id == active.id) item.copy(timestampMs = clamped) else item
+                    if (item.id == active.id) {
+                        val hitSeg = if (item.segmentedMode) TimelineSegment.resolveAt(item.segments, clamped) else null
+                        item.copy(
+                            timestampMs = clamped,
+                            selectedSegmentId = hitSeg?.id ?: item.selectedSegmentId
+                        )
+                    } else item
                 }
             )
         }
         loadPreviewForItem(context.applicationContext, active.id)
+    }
+
+    // ------------------------------------------------------------------
+    // Premiere-Style Segmented Video Filter Timeline Actions
+    // ------------------------------------------------------------------
+    fun toggleSegmentedMode(enabled: Boolean) {
+        val active = _uiState.value.activeItem ?: return
+        if (!active.isVideo) return
+        val dur = active.durationMs.coerceAtLeast(TimelineSegment.MIN_DURATION_MS)
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        val nextSegs = if (enabled && item.segments.isEmpty()) {
+                            listOf(
+                                TimelineSegment(
+                                    startMs = 0L,
+                                    endMs = dur,
+                                    params = item.params,
+                                    presetKey = item.presetKey
+                                )
+                            )
+                        } else item.segments
+                        val nextSel = if (enabled) {
+                            item.selectedSegmentId ?: nextSegs.firstOrNull()?.id
+                        } else item.selectedSegmentId
+                        item.copy(
+                            segmentedMode = enabled,
+                            segments = nextSegs,
+                            selectedSegmentId = nextSel
+                        )
+                    } else item
+                },
+                statusMessage = if (enabled) {
+                    "已开启精确分段滤镜：拖动左右边缘裁剪区间，点「✂ 剪切」拆分多段滤镜"
+                } else {
+                    "已切回全局模式：滤镜作用于整段视频 (0%~100%)"
+                }
+            )
+        }
+        schedulePreviewRender(debounceMs = 0L)
+    }
+
+    fun selectSegment(context: Context, segId: String) {
+        val active = _uiState.value.activeItem ?: return
+        val seg = active.segments.firstOrNull { it.id == segId } ?: return
+        val needSeek = active.timestampMs < seg.startMs || active.timestampMs > seg.endMs
+        val nextTs = if (needSeek) ((seg.startMs + seg.endMs) / 2L) else active.timestampMs
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        item.copy(selectedSegmentId = segId, timestampMs = nextTs)
+                    } else item
+                }
+            )
+        }
+        if (needSeek) {
+            loadPreviewForItem(context.applicationContext, active.id)
+        } else {
+            schedulePreviewRender(debounceMs = 0L)
+        }
+    }
+
+    fun trimSegment(segId: String, rawStartMs: Long, rawEndMs: Long) {
+        val active = _uiState.value.activeItem ?: return
+        val dur = active.durationMs.coerceAtLeast(TimelineSegment.MIN_DURATION_MS)
+        val seg = active.segments.firstOrNull { it.id == segId } ?: return
+        val others = active.segments.filter { it.id != segId }.sortedBy { it.startMs }
+        var leftBound = 0L
+        var rightBound = dur
+        for (o in others) {
+            if (o.endMs <= seg.startMs) leftBound = maxOf(leftBound, o.endMs)
+            if (o.startMs >= seg.endMs) rightBound = minOf(rightBound, o.startMs)
+        }
+        val clampedStart = rawStartMs.coerceIn(leftBound, (rawEndMs - TimelineSegment.MIN_DURATION_MS).coerceAtLeast(leftBound))
+        val clampedEnd = rawEndMs.coerceIn((clampedStart + TimelineSegment.MIN_DURATION_MS).coerceAtMost(rightBound), rightBound)
+        if (clampedEnd - clampedStart < TimelineSegment.MIN_DURATION_MS) return
+
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        item.copy(
+                            segments = item.segments.map { s ->
+                                if (s.id == segId) s.copy(startMs = clampedStart, endMs = clampedEnd) else s
+                            }.sortedBy { it.startMs }
+                        )
+                    } else item
+                }
+            )
+        }
+        schedulePreviewRender(debounceMs = 80L)
+    }
+
+    fun moveSegment(segId: String, rawNewStartMs: Long) {
+        val active = _uiState.value.activeItem ?: return
+        val dur = active.durationMs.coerceAtLeast(TimelineSegment.MIN_DURATION_MS)
+        val seg = active.segments.firstOrNull { it.id == segId } ?: return
+        val span = (seg.endMs - seg.startMs).coerceAtLeast(TimelineSegment.MIN_DURATION_MS)
+        val others = active.segments.filter { it.id != segId }.sortedBy { it.startMs }
+        var leftBound = 0L
+        var rightBound = dur
+        for (o in others) {
+            if (o.endMs <= seg.startMs) leftBound = maxOf(leftBound, o.endMs)
+            if (o.startMs >= seg.endMs) rightBound = minOf(rightBound, o.startMs)
+        }
+        val maxStart = (rightBound - span).coerceAtLeast(leftBound)
+        val clampedStart = rawNewStartMs.coerceIn(leftBound, maxStart)
+        val clampedEnd = (clampedStart + span).coerceAtMost(rightBound)
+
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        item.copy(
+                            segments = item.segments.map { s ->
+                                if (s.id == segId) s.copy(startMs = clampedStart, endMs = clampedEnd) else s
+                            }.sortedBy { it.startMs }
+                        )
+                    } else item
+                }
+            )
+        }
+        schedulePreviewRender(debounceMs = 80L)
+    }
+
+    fun splitSegmentAtPlayhead() {
+        val active = _uiState.value.activeItem ?: return
+        if (!active.isVideo || !active.segmentedMode) return
+        val ph = active.timestampMs
+        val hit = TimelineSegment.resolveAt(active.segments, ph)
+        if (hit == null) {
+            _uiState.update { it.copy(statusMessage = "当前播放头处没有可剪切的滤镜分段") }
+            return
+        }
+        if (ph - hit.startMs < TimelineSegment.MIN_DURATION_MS || hit.endMs - ph < TimelineSegment.MIN_DURATION_MS) {
+            _uiState.update { it.copy(statusMessage = "播放头太靠近分段边缘，每段至少需保留 0.2 秒") }
+            return
+        }
+        val left = hit.copy(endMs = ph)
+        val right = TimelineSegment(
+            startMs = ph,
+            endMs = hit.endMs,
+            params = hit.params,
+            presetKey = hit.presetKey,
+            label = hit.label,
+            colorArgb = hit.colorArgb
+        )
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        val updated = item.segments
+                            .flatMap { if (it.id == hit.id) listOf(left, right) else listOf(it) }
+                            .sortedBy { it.startMs }
+                        item.copy(segments = updated, selectedSegmentId = right.id)
+                    } else item
+                },
+                statusMessage = "已在 ${"%.1f".format(ph / 1000f)}s 处剪切分段，现可单独切换右侧分段预设"
+            )
+        }
+        schedulePreviewRender(debounceMs = 0L)
+    }
+
+    fun addSegmentAtPlayhead() {
+        val active = _uiState.value.activeItem ?: return
+        if (!active.isVideo || !active.segmentedMode) return
+        val dur = active.durationMs.coerceAtLeast(TimelineSegment.MIN_DURATION_MS)
+        val ph = active.timestampMs.coerceIn(0L, dur)
+        if (TimelineSegment.resolveAt(active.segments, ph) != null) {
+            _uiState.update { it.copy(statusMessage = "当前播放头位置已有分段，请移到空白区间再补段") }
+            return
+        }
+        var leftBound = 0L
+        var rightBound = dur
+        for (s in active.segments) {
+            if (s.endMs <= ph) leftBound = maxOf(leftBound, s.endMs)
+            if (s.startMs >= ph) rightBound = minOf(rightBound, s.startMs)
+        }
+        if (rightBound - leftBound < TimelineSegment.MIN_DURATION_MS) {
+            _uiState.update { it.copy(statusMessage = "空白区间过窄，无法新增分段") }
+            return
+        }
+        val newSeg = TimelineSegment(
+            startMs = leftBound,
+            endMs = rightBound,
+            params = active.activeEditParams,
+            presetKey = active.activeEditPresetKey
+        )
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        item.copy(
+                            segments = (item.segments + newSeg).sortedBy { it.startMs },
+                            selectedSegmentId = newSeg.id
+                        )
+                    } else item
+                },
+                statusMessage = "已补充新滤镜分段 (${"%.1f".format(leftBound / 1000f)}s ~ ${"%.1f".format(rightBound / 1000f)}s)"
+            )
+        }
+        schedulePreviewRender(debounceMs = 0L)
+    }
+
+    fun deleteSelectedSegment() {
+        val active = _uiState.value.activeItem ?: return
+        val selId = active.selectedSegmentId ?: return
+        if (!active.isVideo || !active.segmentedMode) return
+        _uiState.update { st ->
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == active.id) {
+                        val rem = item.segments.filterNot { it.id == selId }
+                        item.copy(segments = rem, selectedSegmentId = rem.firstOrNull()?.id)
+                    } else item
+                },
+                statusMessage = "已删除选中分段（空白区间将保留原片）"
+            )
+        }
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun exportCurrentItem(context: Context) {
@@ -467,13 +727,15 @@ class StudioViewModel : ViewModel() {
             val item = st.activeItem ?: return@launch
 
             _uiState.update { it.copy(isRenderingPreview = true) }
+            val effectiveParams = item.resolveParamsAt(item.timestampMs)
+            val previewFrameIdx = if (item.isVideo) (item.timestampMs / 40L).toInt() else 0
             val result = withContext(Dispatchers.Default) {
                 LoFiBitmapEngine.render(
                     source = orig,
-                    rawParams = item.params,
+                    rawParams = effectiveParams,
                     srcFullWidth = item.width,
                     srcFullHeight = item.height,
-                    frameIndex = 0,
+                    frameIndex = previewFrameIdx,
                     videoTimeSec = if (item.isVideo) item.timestampMs / 1000f else null,
                     isVideoExport = false
                 )

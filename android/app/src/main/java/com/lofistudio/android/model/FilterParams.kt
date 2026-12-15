@@ -53,6 +53,7 @@ data class FilterParams(
     val dateStampText: String = "'26  12  14",
     val vhsHeadSwitchEnabled: Boolean = false,
     val vhsHeadSwitchIntensity: Float = 0.55f, // 0.00 .. 1.00
+    val filmDust: Float = 0.0f,                // 0.00 .. 1.00 (projector specks & lint hair)
 
     // --- 自定义自由文字层 (Custom Free Text) ---
     val customTextEnabled: Boolean = false,
@@ -97,6 +98,7 @@ data class FilterParams(
         lightLeakSide = if (lightLeakSide == "right") "right" else "left",
         lightLeakIntensity = lightLeakIntensity.coerceIn(0.0f, 1.0f),
         vhsHeadSwitchIntensity = vhsHeadSwitchIntensity.coerceIn(0.0f, 1.0f),
+        filmDust = filmDust.coerceIn(0.0f, 1.0f),
         customTextPosition = if (customTextPosition in VALID_POSITIONS) customTextPosition else "bottom_left",
         customTextOffsetX = customTextOffsetX.coerceIn(-400, 400),
         customTextOffsetY = customTextOffsetY.coerceIn(-400, 400),
@@ -159,6 +161,7 @@ data class FilterParams(
         put("date_stamp_text", dateStampText)
         put("vhs_head_switch_enabled", vhsHeadSwitchEnabled)
         put("vhs_head_switch_intensity", vhsHeadSwitchIntensity.toDouble())
+        put("film_dust", filmDust.toDouble())
         put("custom_text_enabled", customTextEnabled)
         put("custom_text_content", customTextContent)
         put("custom_text_position", customTextPosition)

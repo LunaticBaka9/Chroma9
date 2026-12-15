@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Preserve the untouched desktop environment for external native tools (kdialog, mpv)
@@ -34,8 +34,12 @@ from presets import (
     BUILTIN_PRESETS,
     PRESET_BY_KEY,
     FilterParams,
+    TimelineSegment,
     load_preset_json,
+    resolve_segment_at,
     save_preset_json,
+    segment_color_for_preset,
+    segment_label_for_preset,
 )
 
 APP_DIR = ffmpeg_manager.get_app_base_dir()
@@ -764,7 +768,7 @@ def format_time(sec: float) -> str:
 
 @dataclass
 class MediaItemState:
-    """Independent per-media grading state, video timestamp, batch selection, and export status."""
+    """Independent per-media grading state, video timestamp, PR timeline segments, batch selection, and export status."""
 
     key: str
     info: engine.MediaInfo
@@ -774,10 +778,18 @@ class MediaItemState:
     timestamp: float = 0.0
     checked: bool = True
     exported: bool = False
+    segmented_mode: bool = False
+    segments: list[TimelineSegment] = field(default_factory=list)
+    selected_segment_id: str | None = None
 
     @property
     def is_modified(self) -> bool:
-        return self.params.to_dict() != self.baseline_params.to_dict()
+        return self.segmented_mode or (self.params.to_dict() != self.baseline_params.to_dict())
+
+    def active_export_segments(self) -> list[TimelineSegment] | None:
+        if self.info.is_video and self.segmented_mode and self.segments:
+            return self.segments
+        return None
 
     @property
     def type_icon(self) -> str:
@@ -1347,6 +1359,253 @@ class ParamSliderRow(QtWidgets.QWidget):
 # ---------------------------------------------------------------------------
 # Background Workers (Non-blocking UI)
 # ---------------------------------------------------------------------------
+class PremiereTimelineWidget(QtWidgets.QWidget):
+    """Adobe Premiere Pro style multi-segment filter track with playhead scrub, trim handles, and clip move."""
+
+    playheadChanged = QtCore.Signal(int)     # timestamp_ms
+    segmentSelected = QtCore.Signal(str)     # segment id
+    segmentsChanged = QtCore.Signal()        # emitted after trim/move
+
+    RULER_H = 22
+    TRACK_TOP = 26
+    TRACK_H = 38
+    MIN_SEG_MS = 200
+    HANDLE_W = 10
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(74)
+        self.setMaximumHeight(78)
+        self.setMouseTracking(True)
+        self.duration_ms: int = 1000
+        self.playhead_ms: int = 0
+        self.segments: list[TimelineSegment] = []
+        self.selected_id: str | None = None
+
+        self._drag_mode: str | None = None  # "playhead" | "trim_l" | "trim_r" | "move"
+        self._drag_seg_id: str | None = None
+        self._drag_start_x: float = 0.0
+        self._orig_start_ms: int = 0
+        self._orig_end_ms: int = 0
+
+    def set_state(
+        self,
+        duration_ms: int,
+        playhead_ms: int,
+        segments: list[TimelineSegment],
+        selected_id: str | None,
+    ) -> None:
+        self.duration_ms = max(200, int(duration_ms))
+        self.playhead_ms = max(0, min(self.duration_ms, int(playhead_ms)))
+        self.segments = segments
+        self.selected_id = selected_id
+        self.update()
+
+    def _track_rect(self) -> QtCore.QRectF:
+        return QtCore.QRectF(48.0, float(self.TRACK_TOP), max(40.0, self.width() - 58.0), float(self.TRACK_H))
+
+    def _ms_to_x(self, ms: int) -> float:
+        r = self._track_rect()
+        frac = max(0.0, min(1.0, ms / float(max(1, self.duration_ms))))
+        return r.left() + frac * r.width()
+
+    def _x_to_ms(self, x: float) -> int:
+        r = self._track_rect()
+        frac = max(0.0, min(1.0, (x - r.left()) / max(1.0, r.width())))
+        return int(round(frac * self.duration_ms))
+
+    def _snap_ms(self, candidate_ms: int) -> int:
+        r = self._track_rect()
+        snap_ms = int(round((10.0 / max(1.0, r.width())) * self.duration_ms))
+        if abs(candidate_ms - self.playhead_ms) <= snap_ms:
+            return self.playhead_ms
+        return candidate_ms
+
+    def _hit_test(self, pos: QtCore.QPointF) -> tuple[str, str | None]:
+        r = self._track_rect()
+        if pos.y() <= self.TRACK_TOP:
+            return "playhead", None
+        if r.top() <= pos.y() <= r.bottom():
+            for seg in self.segments:
+                x1 = self._ms_to_x(seg.start_ms)
+                x2 = self._ms_to_x(seg.end_ms)
+                if x1 - 4 <= pos.x() <= x1 + self.HANDLE_W:
+                    return "trim_l", seg.id
+                if x2 - self.HANDLE_W <= pos.x() <= x2 + 4:
+                    return "trim_r", seg.id
+                if x1 < pos.x() < x2:
+                    return "move", seg.id
+        return "playhead", None
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return
+        pos = event.position()
+        mode, seg_id = self._hit_test(pos)
+        self._drag_mode = mode
+        self._drag_seg_id = seg_id
+        self._drag_start_x = pos.x()
+        if mode == "playhead":
+            self.playhead_ms = self._x_to_ms(pos.x())
+            self.playheadChanged.emit(self.playhead_ms)
+            self.update()
+        elif seg_id:
+            self.selected_id = seg_id
+            seg = next((s for s in self.segments if s.id == seg_id), None)
+            if seg:
+                self._orig_start_ms = seg.start_ms
+                self._orig_end_ms = seg.end_ms
+            self.segmentSelected.emit(seg_id)
+            self.update()
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        pos = event.position()
+        if not self._drag_mode:
+            mode, _ = self._hit_test(pos)
+            if mode in ("trim_l", "trim_r"):
+                self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
+            elif mode == "move":
+                self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            return
+
+        if self._drag_mode == "playhead":
+            self.playhead_ms = self._x_to_ms(pos.x())
+            self.playheadChanged.emit(self.playhead_ms)
+            self.update()
+            return
+
+        seg = next((s for s in self.segments if s.id == self._drag_seg_id), None)
+        if not seg:
+            return
+
+        others = sorted([s for s in self.segments if s.id != seg.id], key=lambda s: s.start_ms)
+        left_bound = 0
+        right_bound = self.duration_ms
+        for o in others:
+            if o.end_ms <= self._orig_start_ms:
+                left_bound = max(left_bound, o.end_ms)
+            if o.start_ms >= self._orig_end_ms:
+                right_bound = min(right_bound, o.start_ms)
+
+        r = self._track_rect()
+        delta_ms = int(round(((pos.x() - self._drag_start_x) / max(1.0, r.width())) * self.duration_ms))
+
+        if self._drag_mode == "trim_l":
+            cand = self._snap_ms(self._orig_start_ms + delta_ms)
+            seg.start_ms = max(left_bound, min(self._orig_end_ms - self.MIN_SEG_MS, cand))
+        elif self._drag_mode == "trim_r":
+            cand = self._snap_ms(self._orig_end_ms + delta_ms)
+            seg.end_ms = max(self._orig_start_ms + self.MIN_SEG_MS, min(right_bound, cand))
+        elif self._drag_mode == "move":
+            self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+            span = self._orig_end_ms - self._orig_start_ms
+            cand_s = self._snap_ms(self._orig_start_ms + delta_ms)
+            cand_s = max(left_bound, min(right_bound - span, cand_s))
+            seg.start_ms = cand_s
+            seg.end_ms = cand_s + span
+
+        self.segmentsChanged.emit()
+        self.update()
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drag_mode:
+            self._drag_mode = None
+            self._drag_seg_id = None
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        w, h = self.width(), self.height()
+
+        # Background
+        p.fillRect(0, 0, w, h, QtGui.QColor("#0F1218"))
+        r = self._track_rect()
+
+        # Ruler strip
+        p.fillRect(QtCore.QRectF(0, 0, w, self.RULER_H), QtGui.QColor("#161A22"))
+        p.setPen(QtGui.QPen(QtGui.QColor("#2B3240"), 1))
+        p.drawLine(0, self.RULER_H, w, self.RULER_H)
+
+        # Track header label "V1 FX"
+        p.fillRect(QtCore.QRectF(0, self.TRACK_TOP, 44, self.TRACK_H), QtGui.QColor("#1A202B"))
+        p.setPen(QtGui.QColor("#4CC9B0"))
+        font_hdr = QtGui.QFont("JetBrains Mono", 8, QtGui.QFont.Weight.Bold)
+        p.setFont(font_hdr)
+        p.drawText(QtCore.QRectF(2, self.TRACK_TOP, 40, self.TRACK_H), QtCore.Qt.AlignmentFlag.AlignCenter, "V1 FX")
+
+        # Track lane backdrop
+        p.fillRect(r, QtGui.QColor("#141820"))
+        p.setPen(QtGui.QPen(QtGui.QColor("#262D3B"), 1))
+        p.drawRoundedRect(r, 4, 4)
+
+        # Ruler time ticks
+        font_tick = QtGui.QFont("JetBrains Mono", 8)
+        p.setFont(font_tick)
+        tick_count = max(4, min(10, int(r.width() // 85)))
+        for i in range(tick_count + 1):
+            t_ms = int(round((i / tick_count) * self.duration_ms))
+            tx = self._ms_to_x(t_ms)
+            p.setPen(QtGui.QColor("#495569"))
+            p.drawLine(QtCore.QPointF(tx, self.RULER_H - 6), QtCore.QPointF(tx, self.RULER_H))
+            p.setPen(QtGui.QColor("#8C98AC"))
+            lbl = format_time(t_ms / 1000.0)
+            p.drawText(QtCore.QRectF(tx - 24, 2, 48, 14), QtCore.Qt.AlignmentFlag.AlignCenter, lbl)
+
+        # Draw Premiere colored filter clip segments
+        font_clip = QtGui.QFont("Noto Sans CJK SC", 9, QtGui.QFont.Weight.DemiBold)
+        p.setFont(font_clip)
+        for seg in sorted(self.segments, key=lambda s: s.start_ms):
+            x1 = self._ms_to_x(seg.start_ms)
+            x2 = self._ms_to_x(seg.end_ms)
+            cw = max(6.0, x2 - x1)
+            crect = QtCore.QRectF(x1, r.top() + 2, cw, r.height() - 4)
+            base_col = QtGui.QColor(seg.color_hex)
+            if not base_col.isValid():
+                base_col = QtGui.QColor("#3B82C4")
+            is_sel = seg.id == self.selected_id
+            fill = QtGui.QColor(base_col)
+            fill.setAlpha(225 if is_sel else 175)
+
+            p.setBrush(fill)
+            p.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF") if is_sel else base_col.lighter(135), 2.0 if is_sel else 1.0))
+            p.drawRoundedRect(crect, 5, 5)
+
+            # Left & right trim handle bars
+            if cw >= 22:
+                handle_col = QtGui.QColor(255, 255, 255, 190 if is_sel else 110)
+                p.fillRect(QtCore.QRectF(crect.left() + 2, crect.top() + 7, 3, crect.height() - 14), handle_col)
+                p.fillRect(QtCore.QRectF(crect.right() - 5, crect.top() + 7, 3, crect.height() - 14), handle_col)
+
+            # Clip preset label
+            if cw >= 36:
+                p.setPen(QtGui.QColor("#FFFFFF"))
+                txt_rect = crect.adjusted(8, 0, -8, 0)
+                elided = p.fontMetrics().elidedText(
+                    seg.label, QtCore.Qt.TextElideMode.ElideRight, int(txt_rect.width())
+                )
+                p.drawText(txt_rect, QtCore.Qt.AlignmentFlag.AlignCenter, elided)
+
+        # Playhead needle + top cap
+        px = self._ms_to_x(self.playhead_ms)
+        cap = QtGui.QPolygonF([
+            QtCore.QPointF(px - 6, 2),
+            QtCore.QPointF(px + 6, 2),
+            QtCore.QPointF(px + 6, 10),
+            QtCore.QPointF(px, 16),
+            QtCore.QPointF(px - 6, 10),
+        ])
+        p.setBrush(QtGui.QColor("#F5A962"))
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.drawPolygon(cap)
+        p.setPen(QtGui.QPen(QtGui.QColor("#F5A962"), 2.0))
+        p.drawLine(QtCore.QPointF(px, 15), QtCore.QPointF(px, h - 2))
+        p.end()
+
+
 class PreviewRenderWorker(QtCore.QThread):
     """Renders a single preview frame via FFmpeg BMP pipe in a background thread."""
 
@@ -1980,6 +2239,55 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.video_bar.setVisible(False)
         lay.addWidget(self.video_bar)
 
+        # Premiere-style segmented filter timeline bar (visible when video is loaded)
+        self.pr_timeline_bar = QtWidgets.QFrame()
+        self.pr_timeline_bar.setObjectName("PreviewFooter")
+        pr_lay = QtWidgets.QVBoxLayout(self.pr_timeline_bar)
+        pr_lay.setContentsMargins(10, 6, 10, 6)
+        pr_lay.setSpacing(6)
+
+        pr_hdr = QtWidgets.QHBoxLayout()
+        pr_hdr.setSpacing(6)
+        self.chk_segmented_mode = QtWidgets.QCheckBox("精确设置（分段滤镜）")
+        self.chk_segmented_mode.setToolTip("关闭时滤镜作用于整段视频 (0%~100%)；开启后可对不同时间段独立设置滤镜并拖拽/剪切分段")
+        self.chk_segmented_mode.toggled.connect(self._on_segmented_mode_toggled)
+        pr_hdr.addWidget(self.chk_segmented_mode)
+
+        self.btn_seg_split = QtWidgets.QPushButton("✂ 播放头剪切")
+        self.btn_seg_split.setObjectName("StripBtn")
+        self.btn_seg_split.setToolTip("在当前播放头位置将滤镜分段一分为二（类似 PR 剃刀工具）")
+        self.btn_seg_split.clicked.connect(self._split_segment_at_playhead)
+        pr_hdr.addWidget(self.btn_seg_split)
+
+        self.btn_seg_add = QtWidgets.QPushButton("+ 补段")
+        self.btn_seg_add.setObjectName("StripBtn")
+        self.btn_seg_add.setToolTip("在当前播放头所处的空白区间插入一段新的滤镜分段")
+        self.btn_seg_add.clicked.connect(self._add_segment_at_playhead)
+        pr_hdr.addWidget(self.btn_seg_add)
+
+        self.btn_seg_del = QtWidgets.QPushButton("删除分段")
+        self.btn_seg_del.setObjectName("StripBtn")
+        self.btn_seg_del.clicked.connect(self._delete_selected_segment)
+        pr_hdr.addWidget(self.btn_seg_del)
+
+        self.lbl_seg_info = QtWidgets.QLabel("全局模式 · 0% ~ 100% 全时长")
+        self.lbl_seg_info.setObjectName("SubHint")
+        pr_hdr.addStretch(1)
+        pr_hdr.addWidget(self.lbl_seg_info)
+        pr_lay.addLayout(pr_hdr)
+
+        self.pr_timeline = PremiereTimelineWidget()
+        self.pr_timeline.playheadChanged.connect(self._on_pr_playhead_changed)
+        self.pr_timeline.segmentSelected.connect(self._on_pr_segment_selected)
+        self.pr_timeline.segmentsChanged.connect(self._on_pr_segments_edited)
+        self.pr_timeline.setVisible(False)
+        pr_lay.addWidget(self.pr_timeline)
+
+        for b in (self.btn_seg_split, self.btn_seg_add, self.btn_seg_del):
+            b.setVisible(False)
+        self.pr_timeline_bar.setVisible(False)
+        lay.addWidget(self.pr_timeline_bar)
+
         # Active filter chain strip
         cli_strip = QtWidgets.QFrame()
         cli_strip.setObjectName("PreviewFooter")
@@ -2194,6 +2502,12 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self._add_slider(
             rl, "vhs_head_switch_intensity", "底边扰动强度 (VHS Tracking)", 0.00, 1.00, 0.55, 0.01, "", 2,
             "控制底边磁带追踪偏移幅度、抖动与边缘软化程度"
+        )
+
+        # 6) 胶片灰尘 / 胶片杂点 (Film Dust & Specks)
+        self._add_slider(
+            rl, "film_dust", "胶片灰尘 / 杂点 (Film Dust)", 0.00, 1.00, 0.00, 0.01, "", 2,
+            "每帧随机位置叠加轻微半透明软边缘深色尘粒与偶发细短毛絮，视频导出时逐帧随机闪现"
         )
 
         lay.addWidget(g_retro)
@@ -2704,9 +3018,12 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             self.seek_slider.setValue(pos)
             self.seek_slider.blockSignals(False)
             self.time_lbl.setText(f"{format_time(self.current_timestamp)} / {format_time(st.info.duration)}")
+            self.pr_timeline_bar.setVisible(True)
+            self._refresh_pr_timeline_ui()
         else:
             self.media_badge.setText(f"🖼 {p.name}  ·  {st.info.width}×{st.info.height}  ·  静态图片")
             self.video_bar.setVisible(False)
+            self.pr_timeline_bar.setVisible(False)
 
         self._highlight_active_in_lists(key)
         self._extract_frame_and_render()
@@ -2720,6 +3037,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.media_badge.setText("未加载文件")
         self.render_badge.setText("滤镜就绪")
         self.video_bar.setVisible(False)
+        self.pr_timeline_bar.setVisible(False)
         self.preview_canvas.set_original(None)
         self.preview_canvas.set_processed(None)
         self._refresh_ffmpeg_cli_display()
@@ -2960,6 +3278,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         if self.active_media_key in self.media_items:
             self.media_items[self.active_media_key].timestamp = self.current_timestamp
         self.time_lbl.setText(f"{format_time(self.current_timestamp)} / {format_time(self.media_info.duration)}")
+        self._sync_segment_for_playhead()
         self._seek_debounce.start()
 
     def _step_video(self, delta: float) -> None:
@@ -2973,7 +3292,199 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.seek_slider.setValue(int((new_t / self.media_info.duration) * 1000))
         self.seek_slider.blockSignals(False)
         self.time_lbl.setText(f"{format_time(self.current_timestamp)} / {format_time(self.media_info.duration)}")
+        self._sync_segment_for_playhead()
         self._extract_frame_and_render()
+
+    # ------------------------------------------------------------------
+    # Premiere-Style Segmented Filter Timeline Actions
+    # ------------------------------------------------------------------
+    def _refresh_pr_timeline_ui(self) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.info.is_video:
+            self.pr_timeline_bar.setVisible(False)
+            return
+        dur_ms = max(200, int(round(st.info.duration * 1000.0)))
+        ph_ms = max(0, min(dur_ms, int(round(self.current_timestamp * 1000.0))))
+
+        self.chk_segmented_mode.blockSignals(True)
+        self.chk_segmented_mode.setChecked(st.segmented_mode)
+        self.chk_segmented_mode.blockSignals(False)
+
+        show_track = st.segmented_mode
+        self.pr_timeline.setVisible(show_track)
+        for b in (self.btn_seg_split, self.btn_seg_add, self.btn_seg_del):
+            b.setVisible(show_track)
+
+        if show_track:
+            self.pr_timeline.set_state(dur_ms, ph_ms, st.segments, st.selected_segment_id)
+            sel = next((s for s in st.segments if s.id == st.selected_segment_id), None)
+            if sel:
+                self.lbl_seg_info.setText(
+                    f"共 {len(st.segments)} 段 · 选中: {format_time(sel.start_ms/1000)}~{format_time(sel.end_ms/1000)} [{sel.label}]"
+                )
+            else:
+                self.lbl_seg_info.setText(f"共 {len(st.segments)} 段 · 当前播放头在空白区（原片）")
+        else:
+            self.lbl_seg_info.setText("全局模式 · 0% ~ 100% 全时长")
+
+    def _on_segmented_mode_toggled(self, checked: bool) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.info.is_video:
+            return
+        st.segmented_mode = checked
+        dur_ms = max(200, int(round(st.info.duration * 1000.0)))
+        if checked and not st.segments:
+            seg = TimelineSegment(
+                start_ms=0,
+                end_ms=dur_ms,
+                params=st.params.copy(),
+                preset_key=st.preset_key,
+                label=segment_label_for_preset(st.preset_key),
+                color_hex=segment_color_for_preset(st.preset_key),
+            )
+            st.segments = [seg]
+            st.selected_segment_id = seg.id
+        elif checked and st.segments and not st.selected_segment_id:
+            st.selected_segment_id = st.segments[0].id
+        self._refresh_pr_timeline_ui()
+        self._sync_segment_for_playhead()
+        self._refresh_single_item_badge(st.key)
+        self._refresh_ffmpeg_cli_display()
+        self._trigger_preview_render()
+        self.status_bar.showMessage(
+            "已开启「精确分段滤镜」：拖拽色块边缘裁剪起止点，点击「✂ 播放头剪切」拆分多段不同滤镜"
+            if checked
+            else "已切回全局模式：当前参数作用于整段视频 (0%~100%)"
+        )
+
+    def _on_pr_playhead_changed(self, ms: int) -> None:
+        if not self.media_info or not self.media_info.is_video or self.media_info.duration <= 0:
+            return
+        self.current_timestamp = max(0.0, min(self.media_info.duration - 0.05, ms / 1000.0))
+        if self.active_media_key in self.media_items:
+            self.media_items[self.active_media_key].timestamp = self.current_timestamp
+        self.seek_slider.blockSignals(True)
+        self.seek_slider.setValue(int((self.current_timestamp / self.media_info.duration) * 1000))
+        self.seek_slider.blockSignals(False)
+        self.time_lbl.setText(f"{format_time(self.current_timestamp)} / {format_time(self.media_info.duration)}")
+        self._sync_segment_for_playhead()
+        self._seek_debounce.start()
+
+    def _on_pr_segment_selected(self, seg_id: str) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.segmented_mode:
+            return
+        seg = next((s for s in st.segments if s.id == seg_id), None)
+        if not seg:
+            return
+        st.selected_segment_id = seg.id
+        self.params = seg.params.copy()
+        self.active_preset_key = seg.preset_key
+        self._sync_ui_from_params(self.params)
+        self._highlight_preset_button(self.active_preset_key)
+        self._refresh_pr_timeline_ui()
+        self._trigger_preview_render()
+
+    def _on_pr_segments_edited(self) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.segmented_mode:
+            return
+        st.exported = False
+        self._refresh_pr_timeline_ui()
+        self._refresh_ffmpeg_cli_display()
+        self._preview_debounce.start()
+
+    def _sync_segment_for_playhead(self) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.info.is_video or not st.segmented_mode:
+            return
+        ph_ms = int(round(self.current_timestamp * 1000.0))
+        hit = resolve_segment_at(st.segments, ph_ms)
+        if hit is not None:
+            if st.selected_segment_id != hit.id:
+                st.selected_segment_id = hit.id
+                self.params = hit.params.copy()
+                self.active_preset_key = hit.preset_key
+                self._sync_ui_from_params(self.params)
+                self._highlight_preset_button(self.active_preset_key)
+        self._refresh_pr_timeline_ui()
+
+    def _split_segment_at_playhead(self) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.info.is_video or not st.segmented_mode:
+            return
+        ph_ms = int(round(self.current_timestamp * 1000.0))
+        hit = resolve_segment_at(st.segments, ph_ms)
+        if not hit:
+            self.status_bar.showMessage("当前播放头处没有可剪切的滤镜分段，请先拖动播放头到色块内")
+            return
+        if ph_ms - hit.start_ms < PremiereTimelineWidget.MIN_SEG_MS or hit.end_ms - ph_ms < PremiereTimelineWidget.MIN_SEG_MS:
+            self.status_bar.showMessage("播放头太靠近分段边缘（每段至少需保留 0.2 秒），请移动播放头后再剪切")
+            return
+        right_seg = TimelineSegment(
+            start_ms=ph_ms,
+            end_ms=hit.end_ms,
+            params=hit.params.copy(),
+            preset_key=hit.preset_key,
+            label=hit.label,
+            color_hex=hit.color_hex,
+        )
+        hit.end_ms = ph_ms
+        st.segments.append(right_seg)
+        st.segments.sort(key=lambda s: s.start_ms)
+        st.selected_segment_id = right_seg.id
+        self.params = right_seg.params.copy()
+        self.active_preset_key = right_seg.preset_key
+        self._sync_ui_from_params(self.params)
+        self._highlight_preset_button(self.active_preset_key)
+        self._refresh_pr_timeline_ui()
+        self._refresh_ffmpeg_cli_display()
+        self.status_bar.showMessage(f"已在 {format_time(ph_ms/1000)} 处完成剪切，现可为右侧新分段独立切换预设或微调参数")
+
+    def _add_segment_at_playhead(self) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.info.is_video or not st.segmented_mode:
+            return
+        dur_ms = max(200, int(round(st.info.duration * 1000.0)))
+        ph_ms = max(0, min(dur_ms, int(round(self.current_timestamp * 1000.0))))
+        if resolve_segment_at(st.segments, ph_ms) is not None:
+            self.status_bar.showMessage("当前播放头已有分段覆盖，请移到空白区间再点击「+ 补段」")
+            return
+        left_b = 0
+        right_b = dur_ms
+        for s in st.segments:
+            if s.end_ms <= ph_ms:
+                left_b = max(left_b, s.end_ms)
+            if s.start_ms >= ph_ms:
+                right_b = min(right_b, s.start_ms)
+        if right_b - left_b < PremiereTimelineWidget.MIN_SEG_MS:
+            self.status_bar.showMessage("空白区间过窄，无法插入新分段")
+            return
+        new_seg = TimelineSegment(
+            start_ms=left_b,
+            end_ms=right_b,
+            params=self.params.copy(),
+            preset_key=self.active_preset_key,
+            label=segment_label_for_preset(self.active_preset_key),
+            color_hex=segment_color_for_preset(self.active_preset_key),
+        )
+        st.segments.append(new_seg)
+        st.segments.sort(key=lambda s: s.start_ms)
+        st.selected_segment_id = new_seg.id
+        self._refresh_pr_timeline_ui()
+        self._refresh_ffmpeg_cli_display()
+        self._trigger_preview_render()
+
+    def _delete_selected_segment(self) -> None:
+        st = self.media_items.get(self.active_media_key or "")
+        if not st or not st.info.is_video or not st.segmented_mode or not st.selected_segment_id:
+            return
+        st.segments = [s for s in st.segments if s.id != st.selected_segment_id]
+        st.selected_segment_id = st.segments[0].id if st.segments else None
+        self._refresh_pr_timeline_ui()
+        self._refresh_ffmpeg_cli_display()
+        self._trigger_preview_render()
+        self.status_bar.showMessage("已删除选中分段（空白区间将保留原片画面）")
 
     # ------------------------------------------------------------------
     # Parameter Sync, Debounced Live Preview & Presets
@@ -3015,6 +3526,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             date_stamp_text=self.edit_date_stamp.text(),
             vhs_head_switch_enabled=self.chk_vhs_head.isChecked(),
             vhs_head_switch_intensity=self._sliders["vhs_head_switch_intensity"].value(),
+            film_dust=self._sliders["film_dust"].value(),
             custom_text_enabled=self.chk_custom_text.isChecked(),
             custom_text_content=self.edit_custom_text.text(),
             custom_text_position=str(self.cmb_custom_text_pos.currentData() or "bottom_left"),
@@ -3060,6 +3572,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             "crt_depth": p.crt_depth,
             "light_leak_intensity": p.light_leak_intensity,
             "vhs_head_switch_intensity": p.vhs_head_switch_intensity,
+            "film_dust": p.film_dust,
             "custom_text_size": float(p.custom_text_size),
             "custom_text_offset_x": float(p.custom_text_offset_x),
             "custom_text_offset_y": float(p.custom_text_offset_y),
@@ -3157,8 +3670,17 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self._highlight_preset_button(key)
         if self.active_media_key in self.media_items:
             st = self.media_items[self.active_media_key]
-            st.params = self.params.copy()
-            st.preset_key = key
+            if st.info.is_video and st.segmented_mode and st.selected_segment_id:
+                seg = next((s for s in st.segments if s.id == st.selected_segment_id), None)
+                if seg:
+                    seg.params = self.params.copy()
+                    seg.preset_key = key
+                    seg.label = tpl.short_label
+                    seg.color_hex = segment_color_for_preset(key)
+                self._refresh_pr_timeline_ui()
+            else:
+                st.params = self.params.copy()
+                st.preset_key = key
             st.exported = False
             self._refresh_single_item_badge(st.key)
         self._refresh_ffmpeg_cli_display()
@@ -3243,8 +3765,17 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self._highlight_preset_button(None)
         if self.active_media_key in self.media_items:
             st = self.media_items[self.active_media_key]
-            st.params = self.params.copy()
-            st.preset_key = None
+            if st.info.is_video and st.segmented_mode and st.selected_segment_id:
+                seg = next((s for s in st.segments if s.id == st.selected_segment_id), None)
+                if seg:
+                    seg.params = self.params.copy()
+                    seg.preset_key = None
+                    seg.label = "自定义"
+                    seg.color_hex = segment_color_for_preset(None)
+                self._refresh_pr_timeline_ui()
+            else:
+                st.params = self.params.copy()
+                st.preset_key = None
             st.exported = False
             self._refresh_single_item_badge(st.key)
         self._refresh_ffmpeg_cli_display()
@@ -3287,6 +3818,13 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         seq = self._render_seq
         self.preview_canvas.set_rendering(True)
 
+        render_params = self.params.copy()
+        st = self.media_items.get(self.active_media_key or "")
+        if st and st.info.is_video and st.segmented_mode:
+            ph_ms = int(round(self.current_timestamp * 1000.0))
+            hit = resolve_segment_at(st.segments, ph_ms)
+            render_params = hit.params.copy() if hit else FilterParams()
+
         worker = PreviewRenderWorker(
             seq=seq,
             base_frame_path=self._base_frame_path,
@@ -3294,7 +3832,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             base_h=self._base_h,
             src_w=self.media_info.width,
             src_h=self.media_info.height,
-            params=self.params.copy(),
+            params=render_params,
             is_video=self.media_info.is_video,
         )
         worker.finishedRender.connect(self._on_preview_rendered)
@@ -3329,10 +3867,15 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             in_path = Path("input.mp4")
             out_path = Path("output_lofi.mp4")
 
-        fg = engine.build_filter_graph(self.params, info.width, info.height, is_video=info.is_video, for_export=True)
+        st = self.media_items.get(self.active_media_key or "")
+        segs = st.active_export_segments() if st else None
+        if segs:
+            fg = engine.build_segmented_filter_graph(segs, info, self.params)
+        else:
+            fg = engine.build_filter_graph(self.params, info.width, info.height, is_video=info.is_video, for_export=True)
         self.filter_preview_line.setText(fg.filter_spec if fg.filter_spec else "(无启用的视频滤镜 · 原画直通)")
 
-        cmd = engine.build_ffmpeg_export_command(in_path, out_path, self.params, info)
+        cmd = engine.build_ffmpeg_export_command(in_path, out_path, self.params, info, segments=segs)
         self.txt_ffmpeg_cmd.setPlainText(engine.format_shell_command(cmd))
 
     # ------------------------------------------------------------------
@@ -3412,6 +3955,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
 
         clip_out = self._temp_dir / f"preview_3s_{int(time.time())}.mp4"
         clip_dur = min(3.0, max(0.5, self.media_info.duration - self.current_timestamp))
+        st = self.media_items.get(self.active_media_key or "")
         cmd = engine.build_ffmpeg_export_command(
             self.media_info.path,
             clip_out,
@@ -3420,6 +3964,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             start_time=self.current_timestamp,
             duration=clip_dur,
             fast_preview=True,
+            segments=st.active_export_segments() if st else None,
         )
 
         self.btn_preview_3s.setEnabled(False)
@@ -3469,7 +4014,9 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             out_path = out_path.with_suffix(suffix)
         os.makedirs(str(out_path.parent), exist_ok=True)
         self.status_bar.showMessage(f"正在按专属参数导出当前素材至: {out_path} ...")
-        cmd = engine.build_ffmpeg_export_command(st.info.path, out_path, st.params, st.info)
+        cmd = engine.build_ffmpeg_export_command(
+            st.info.path, out_path, st.params, st.info, segments=st.active_export_segments()
+        )
         self._start_export_jobs([(cmd, st.info.duration, out_path, out_path.name, st.key)], is_batch=False)
 
     def _start_export_jobs(
@@ -3659,7 +4206,9 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
 
             out_path = out_dir / cand_name
             # Build FFmpeg command using THIS item's own independent FilterParams
-            cmd = engine.build_ffmpeg_export_command(p, out_path, st.params, st.info)
+            cmd = engine.build_ffmpeg_export_command(
+                p, out_path, st.params, st.info, segments=st.active_export_segments()
+            )
             jobs.append((cmd, st.info.duration, out_path, f"{p.name} [{st.preset_label}]", st.key))
 
         if jobs:

@@ -4,12 +4,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
 import com.lofistudio.android.model.FilterParams
+import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -287,6 +289,13 @@ object LoFiBitmapEngine {
             active += "Bloom"
         }
 
+        // 9b. Procedural Film Dust / Projector Specks & Fine Lint Hair
+        if (p.filmDust > 0.005f) {
+            val dustSeed = (frameIndex.toLong() + 1L) * 7919L + 1337L
+            drawFilmDust(canvas, w, h, p.filmDust, dustSeed)
+            active += "FilmDust(${"%.2f".format(p.filmDust)})"
+        }
+
         // 10. Vignette
         if (p.vignetteAngle > 0.005f) {
             val strength = (p.vignetteAngle / 1.15f).coerceIn(0f, 1f)
@@ -330,6 +339,78 @@ object LoFiBitmapEngine {
 
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         return RenderStats(work, elapsedMs, active)
+    }
+
+    private fun drawFilmDust(canvas: Canvas, w: Int, h: Int, intensity: Float, seed: Long) {
+        val k = intensity.coerceIn(0f, 1f)
+        val rng = Random(seed)
+        val scale = (min(w, h) / 720f).coerceIn(0.45f, 2.5f)
+
+        // 1) Soft-edged semi-transparent dark dust specks & organic micro-blots
+        val speckCount = (6 + k * 42f).roundToInt()
+        val speckPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        for (i in 0 until speckCount) {
+            val cx = rng.nextFloat() * w
+            val cy = rng.nextFloat() * h
+            val r = ((1.2f + rng.nextFloat() * 3.1f) * scale).coerceAtLeast(1.0f)
+            val maxAlpha = ((52f + rng.nextFloat() * 98f) * (0.45f + 0.55f * k)).roundToInt().coerceIn(24, 175)
+            val tintR = 16 + rng.nextInt(14)
+            val tintG = 14 + rng.nextInt(12)
+            val tintB = 12 + rng.nextInt(10)
+
+            speckPaint.shader = RadialGradient(
+                cx,
+                cy,
+                r,
+                intArrayOf(
+                    Color.argb(maxAlpha, tintR, tintG, tintB),
+                    Color.argb((maxAlpha * 0.48f).roundToInt(), tintR, tintG, tintB),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.58f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            // Slight elliptical irregularity for organic dust feel
+            val sx = 0.72f + rng.nextFloat() * 0.65f
+            val sy = 0.72f + rng.nextFloat() * 0.65f
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(rng.nextFloat() * 180f)
+            canvas.scale(sx, sy)
+            canvas.translate(-cx, -cy)
+            canvas.drawCircle(cx, cy, r, speckPaint)
+            canvas.restore()
+        }
+
+        // 2) Occasional fine short curved lint / hair fibers
+        val hairCount = (k * 4.2f).roundToInt() + if (rng.nextFloat() < k * 0.65f) 1 else 0
+        if (hairCount > 0) {
+            val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+            }
+            val path = Path()
+            for (i in 0 until hairCount) {
+                val x0 = rng.nextFloat() * w
+                val y0 = rng.nextFloat() * h
+                val len = (14f + rng.nextFloat() * 30f) * scale
+                val angle = rng.nextFloat() * (2.0 * PI)
+                val x2 = x0 + (cos(angle) * len).toFloat()
+                val y2 = y0 + (sin(angle) * len).toFloat()
+                val bend = (rng.nextFloat() - 0.5f) * len * 0.75f
+                val mx = (x0 + x2) * 0.5f - (sin(angle) * bend).toFloat()
+                val my = (y0 + y2) * 0.5f + (cos(angle) * bend).toFloat()
+
+                val alpha = ((46f + rng.nextFloat() * 68f) * (0.45f + 0.55f * k)).roundToInt().coerceIn(22, 130)
+                hairPaint.color = Color.argb(alpha, 22, 18, 16)
+                hairPaint.strokeWidth = ((0.75f + rng.nextFloat() * 0.85f) * scale).coerceAtLeast(0.8f)
+
+                path.reset()
+                path.moveTo(x0, y0)
+                path.quadTo(mx, my, x2, y2)
+                canvas.drawPath(path, hairPaint)
+            }
+        }
     }
 
     private fun scaleShift(px: Int, ratio: Float): Int {
