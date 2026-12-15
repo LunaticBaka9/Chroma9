@@ -38,7 +38,9 @@ object Presets {
                 caV = 0,
                 grainStrength = 6,
                 vignetteAngle = FilterParams.PI_OVER_4,
-                filmDust = 0.14f,
+                vhsHeadSwitchEnabled = false,
+                vhsHeadSwitchIntensity = 0.0f,
+                filmDust = 0.0f,
                 fpsMode = "24"
             )
         ),
@@ -63,7 +65,9 @@ object Presets {
                 bloomThreshold = 210,
                 bloomSigma = 10.0f,
                 grainStrength = 4,
-                filmDust = 0.20f,
+                vhsHeadSwitchEnabled = false,
+                vhsHeadSwitchIntensity = 0.0f,
+                filmDust = 0.0f,
                 fpsMode = "original"
             )
         ),

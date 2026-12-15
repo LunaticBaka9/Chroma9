@@ -2610,7 +2610,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.chk_vhs_head.toggled.connect(lambda _c: self._on_param_ui_changed("vhs_head_switch_enabled"))
         rl.addWidget(self.chk_vhs_head)
         self._add_slider(
-            rl, "vhs_head_switch_intensity", "底边扰动强度 (VHS Tracking)", 0.00, 1.00, 0.55, 0.01, "", 2,
+            rl, "vhs_head_switch_intensity", "底边扰动强度 (VHS Tracking)", 0.00, 1.00, 0.00, 0.01, "", 2,
             "控制底边磁带追踪偏移幅度、抖动与边缘软化程度"
         )
 

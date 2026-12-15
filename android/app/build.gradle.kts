@@ -42,8 +42,8 @@ android {
         applicationId = "com.lunaticbaka.chroma9"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.0-chroma9"
+        versionCode = 4
+        versionName = "0.3.0-chroma9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -64,7 +64,7 @@ class FilterParams:
     date_stamp_text: str = "'26  12  14"
 
     vhs_head_switch_enabled: bool = False
-    vhs_head_switch_intensity: float = 0.55  # 0.0 .. 1.0
+    vhs_head_switch_intensity: float = 0.0  # 0.0 .. 1.0
 
     film_dust: float = 0.0                  # 0.0 .. 1.0 (projector specks & lint hair)
     film_scratch: float = 0.0               # 0.0 .. 1.0 (vertical drifting scratches & curved filaments)
@@ -349,7 +349,9 @@ BUILTIN_PRESETS: list[PresetTemplate] = [
             crt_enabled=False,
             light_leak_enabled=False,
             date_stamp_enabled=False,
-            film_dust=0.14,
+            vhs_head_switch_enabled=False,
+            vhs_head_switch_intensity=0.0,
+            film_dust=0.0,
             fps_mode="24",
             crf=21,
             audio_mode="copy",
@@ -386,7 +388,9 @@ BUILTIN_PRESETS: list[PresetTemplate] = [
             crt_enabled=False,
             light_leak_enabled=False,
             date_stamp_enabled=False,
-            film_dust=0.20,
+            vhs_head_switch_enabled=False,
+            vhs_head_switch_intensity=0.0,
+            film_dust=0.0,
             fps_mode="original",
             crf=23,
             audio_mode="copy",

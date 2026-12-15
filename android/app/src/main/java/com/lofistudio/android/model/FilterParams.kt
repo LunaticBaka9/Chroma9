@@ -52,7 +52,7 @@ data class FilterParams(
     val dateStampEnabled: Boolean = false,
     val dateStampText: String = "'26  12  14",
     val vhsHeadSwitchEnabled: Boolean = false,
-    val vhsHeadSwitchIntensity: Float = 0.55f, // 0.00 .. 1.00
+    val vhsHeadSwitchIntensity: Float = 0.0f,  // 0.00 .. 1.00
     val filmDust: Float = 0.0f,                // 0.00 .. 1.00 (projector specks & lint hair)
     val filmScratch: Float = 0.0f,             // 0.00 .. 1.00 (vertical drifting scratches & curved filaments)
     val brightnessFlicker: Float = 0.0f,       // 0.00 .. 1.00 (vintage projector lamp/shutter breathing)
