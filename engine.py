@@ -522,7 +522,21 @@ def build_filter_graph(
         post_nodes.append(f"vignette=angle={p.vignette_angle:.3f}")
         active_names.append("Vignette")
 
-    # 5. Text & Retro Overlay Layers (auto-detects monospace / CJK fonts safely)
+    # 4g. Conform output FPS BEFORE Film Dust so even Step-Print repeated frames
+    # receive brand-new per-frame random dust specks on every output frame
+    if for_export and is_video:
+        if force_output_fps is not None:
+            post_nodes.append(f"fps={int(force_output_fps)}")
+            active_names.append(f"{int(force_output_fps)}fps")
+        elif p.fps_mode in ("24", "18"):
+            post_nodes.append(f"fps={p.fps_mode}")
+            active_names.append(f"{p.fps_mode}fps")
+        elif p.step_print_enabled:
+            post_nodes.append("fps=24")
+            active_names.append("24fps")
+
+    # 5. Text & Retro Overlay Layers + final container format (ALWAYS AFTER Film Dust)
+    tail_nodes: list[str] = []
     has_dt = ffmpeg_has_drawtext()
 
     # 5a. Retro Parameter Gauge / Hint Overlay (optional standalone status bar)
@@ -532,7 +546,7 @@ def build_filter_graph(
         if gf:
             esc_f = gf.replace("\\", "\\\\").replace(":", "\\:")
             esc_t = _escape_drawtext_text(g_txt)
-            post_nodes.append(
+            tail_nodes.append(
                 f"drawtext=fontfile='{esc_f}':expansion=none:text='{esc_t}'"
                 f":fontcolor=#7CFF8A:fontsize=h*0.036"
                 f":box=1:boxcolor=#050A18@0.65:boxborderw=8"
@@ -592,7 +606,7 @@ def build_filter_graph(
                 elif p.custom_text_start > 0.0:
                     dt_parts.append(f"enable='gte(t,{p.custom_text_start:.2f})'")
 
-            post_nodes.append("drawtext=" + ":".join(dt_parts))
+            tail_nodes.append("drawtext=" + ":".join(dt_parts))
             active_names.append("CustomText")
 
     # 5c. Bottom-Right Vintage Quartz Date Stamp (drawtext — ALWAYS LAST visual layer)
@@ -601,7 +615,7 @@ def build_filter_graph(
         if font_path:
             esc_txt = _escape_drawtext_text(p.date_stamp_text.strip())
             esc_font = font_path.replace("\\", "\\\\").replace(":", "\\:")
-            post_nodes.append(
+            tail_nodes.append(
                 f"drawtext=fontfile='{esc_font}':expansion=none:text='{esc_txt}'"
                 f":fontcolor=#FF7A1A@0.92:fontsize=h*0.042"
                 f":shadowcolor=#7A2000@0.75:shadowx=2:shadowy=2"
@@ -609,23 +623,14 @@ def build_filter_graph(
             )
             active_names.append("DateStamp")
 
-    # 6. Video export output FPS & even dimension / pixel format safety
+    # 6. Even dimension & yuv420p container safety (video export)
     if for_export and is_video:
-        if force_output_fps is not None:
-            post_nodes.append(f"fps={int(force_output_fps)}")
-            active_names.append(f"{int(force_output_fps)}fps")
-        elif p.fps_mode in ("24", "18"):
-            post_nodes.append(f"fps={p.fps_mode}")
-            active_names.append(f"{p.fps_mode}fps")
-        elif p.step_print_enabled:
-            # Conform step-printed footage cleanly to standard 24fps container cadence
-            post_nodes.append("fps=24")
-            active_names.append("24fps")
         if not already_scaled_even:
-            post_nodes.append(f"scale={target_w}:{target_h}")
-        post_nodes.append("setsar=1,format=yuv420p")
+            tail_nodes.append(f"scale={target_w}:{target_h}")
+        tail_nodes.append("setsar=1,format=yuv420p")
 
-    # 3c & 4g. Combine optional Halation/Bloom branch and optional Film Dust/Specks branch
+    # 3c & 4h. Combine optional Halation/Bloom branch (before post_nodes) and
+    # optional Film Dust/Specks branch (AFTER blurs/tmix/VLC/Bloom/vignette/output-FPS, before text/output)
     use_bloom = p.bloom_opacity > 0.005
     use_dust = p.film_dust > 0.005
 
@@ -656,58 +661,91 @@ def build_filter_graph(
             parts.append(f"{cur_pad}{pre_chain}{pre_out}")
             cur_pad = pre_out
 
-        if use_dust:
-            k = p.film_dust
-            active_names.append(f"FilmDust({k:.2f})")
-            th = int(round(34 + 20 * k))
-            dust_op = round(0.32 + 0.58 * k, 3)
-            n_flags = "t+u" if (is_video and for_export) else "u"
-            s1 = 17 + (seed_offset * 31) % 997
-            s2 = 73 + (seed_offset * 53) % 997
-            dbase = f"[{pad_prefix}d_base]"
-            dsrc = f"[{pad_prefix}d_src]"
-            dn1 = f"[{pad_prefix}d_n1]"
-            dn2 = f"[{pad_prefix}d_n2]"
-            dm1 = f"[{pad_prefix}d_m1]"
-            dm2 = f"[{pad_prefix}d_m2]"
-            dsp = f"[{pad_prefix}d_sp]"
-            dhr = f"[{pad_prefix}d_hr]"
-            dsp2 = f"[{pad_prefix}d_sp2]"
-            dhr2 = f"[{pad_prefix}d_hr2]"
-            dsmall = f"[{pad_prefix}d_sm]"
-            dfull = f"[{pad_prefix}d_full]"
-            dbref = f"[{pad_prefix}d_bref]"
-            dbrgb = f"[{pad_prefix}d_brgb]"
-            dout = f"[{pad_prefix}d_out]"
-
-            parts.append(f"{cur_pad}split=2{dbase}{dsrc}")
-            parts.append(
-                f"{dsrc}scale=280:160:flags=fast_bilinear,format=yuv420p,"
-                f"lutyuv=y=128:u=128:v=128,split=2{dn1}{dn2}"
-            )
-            parts.append(
-                f"{dn1}noise=c0s=100:c0f={n_flags}:c0_seed={s1},"
-                f"lutyuv=y='if(lt(val,{th}),0,255)':u=128:v=128{dm1}"
-            )
-            parts.append(
-                f"{dn2}noise=c0s=100:c0f={n_flags}:c0_seed={s2},"
-                f"lutyuv=y='if(lt(val,{th}),0,255)':u=128:v=128{dm2}"
-            )
-            parts.append(f"{dm1}{dm2}blend=all_mode=lighten,split=2{dsp}{dhr}")
-            parts.append(f"{dsp}gblur=sigma=0.65{dsp2}")
-            parts.append(f"{dhr}lutyuv=y='if(lt(val,100),0,255)':u=128:v=128,boxblur=lr=4:lp=1{dhr2}")
-            parts.append(
-                f"{dsp2}{dhr2}blend=all_mode=darken,"
-                f"lutyuv=y='clip((val-210)*255/45,0,255)':u=128:v=128,format=gbrp{dsmall}"
-            )
-            parts.append(f"{dsmall}{dbase}scale2ref=flags=bilinear{dfull}{dbref}")
-            parts.append(f"{dbref}format=gbrp{dbrgb}")
-            parts.append(f"{dbrgb}{dfull}blend=all_mode=multiply:all_opacity={dust_op:.3f}{dout}")
-            cur_pad = dout
-
+        # Apply optics/retro FX + vignette + output FPS BEFORE Film Dust so dust is never blurred/washed out
         post_chain = ",".join(post_nodes)
         if post_chain:
-            parts.append(f"{cur_pad}{post_chain}{output_pad}")
+            if use_dust:
+                fx_out = f"[{pad_prefix}fx_out]"
+                parts.append(f"{cur_pad}{post_chain}{fx_out}")
+                cur_pad = fx_out
+            else:
+                tail_nodes = post_nodes + tail_nodes
+
+        if use_dust:
+            # Resolution-proportional, spatially decorrelated (hflip/vflip) 3-strata Film Dust:
+            # - Layer A (240x140): prominent charcoal circular/elliptical specks (~5-10px on HD/FHD)
+            # - Layer B (460x260): crisp dark fine micro-specks (~2.5-5px on HD/FHD)
+            # - Layer C (440x248): sparse short tilted charcoal lint/hair fibers
+            # Calibrated against FFmpeg noise(c0s=100, c0f=t+u) actual range [72, 187].
+            k = p.film_dust
+            active_names.append(f"FilmDust({k:.2f})")
+            th_big = int(round(82.5 + 9.5 * k))
+            th_fine = int(round(81.0 + 9.0 * k))
+            th_hair = int(round(81.0 + 5.5 * k))
+            dust_op = round(0.68 + 0.30 * k, 3)
+            n_flags = "t+u" if (is_video and for_export) else "u"
+            base_seed = (seed_offset * 131) % 9973
+            seeds = [17 + (base_seed + pr) % 997 for pr in (11, 41, 79, 127, 173, 229, 281, 347, 419)]
+
+            def _p(tag: str) -> str:
+                return f"[{pad_prefix}{tag}]"
+
+            parts.append(f"{cur_pad}split=2{_p('d_base')}{_p('d_src')}")
+            parts.append(f"{_p('d_src')}split=3{_p('d_sA')}{_p('d_sB')}{_p('d_sH')}")
+
+            # Layer A: Prominent charcoal round/oval dots
+            parts.append(
+                f"{_p('d_sA')}scale=240:140:flags=fast_bilinear,format=yuv420p,"
+                f"lutyuv=y=128:u=128:v=128,split=3{_p('da1')}{_p('da2')}{_p('da3')}"
+            )
+            parts.append(f"{_p('da1')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[0]},lutyuv=y='if(lt(val,{th_big}),0,255)':u=128:v=128{_p('dam1')}")
+            parts.append(f"{_p('da2')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[1]},hflip,lutyuv=y='if(lt(val,{th_big}),0,255)':u=128:v=128{_p('dam2')}")
+            parts.append(f"{_p('da3')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[2]},vflip,lutyuv=y='if(lt(val,{th_big}),0,255)':u=128:v=128{_p('dam3')}")
+            parts.append(f"{_p('dam1')}{_p('dam2')}blend=all_mode=lighten{_p('da12')}")
+            parts.append(
+                f"{_p('da12')}{_p('dam3')}blend=all_mode=lighten,gblur=sigma=0.45,"
+                f"lutyuv=y='clip((val-212)*255/32,0,255)':u=128:v=128,scale=460:260:flags=bilinear{_p('da_out')}"
+            )
+
+            # Layer B: Crisp fine dark micro-specks
+            parts.append(
+                f"{_p('d_sB')}scale=460:260:flags=fast_bilinear,format=yuv420p,"
+                f"lutyuv=y=128:u=128:v=128,split=3{_p('db1')}{_p('db2')}{_p('db3')}"
+            )
+            parts.append(f"{_p('db1')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[3]},lutyuv=y='if(lt(val,{th_fine}),0,255)':u=128:v=128{_p('dbm1')}")
+            parts.append(f"{_p('db2')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[4]},hflip,lutyuv=y='if(lt(val,{th_fine}),0,255)':u=128:v=128{_p('dbm2')}")
+            parts.append(f"{_p('db3')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[5]},vflip,lutyuv=y='if(lt(val,{th_fine}),0,255)':u=128:v=128{_p('dbm3')}")
+            parts.append(f"{_p('dbm1')}{_p('dbm2')}blend=all_mode=lighten{_p('db12')}")
+            parts.append(
+                f"{_p('db12')}{_p('dbm3')}blend=all_mode=lighten,gblur=sigma=0.35,"
+                f"lutyuv=y='clip((val-206)*255/38,0,255)':u=128:v=128{_p('db_out')}"
+            )
+
+            # Layer C: Sparse crisp short tilted charcoal lint/hair fibers
+            parts.append(
+                f"{_p('d_sH')}scale=440:248:flags=fast_bilinear,format=yuv420p,"
+                f"lutyuv=y=128:u=128:v=128,split=3{_p('dh1')}{_p('dh2')}{_p('dh3')}"
+            )
+            parts.append(f"{_p('dh1')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[6]},lutyuv=y='if(lt(val,{th_hair}),0,255)':u=128:v=128{_p('dhm1')}")
+            parts.append(f"{_p('dh2')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[7]},hflip,lutyuv=y='if(lt(val,{th_hair}),0,255)':u=128:v=128{_p('dhm2')}")
+            parts.append(f"{_p('dh3')}noise=c0s=100:c0f={n_flags}:c0_seed={seeds[8]},vflip,lutyuv=y='if(lt(val,{th_hair}),0,255)':u=128:v=128{_p('dhm3')}")
+            parts.append(f"{_p('dhm1')}{_p('dhm2')}blend=all_mode=lighten{_p('dh12')}")
+            parts.append(
+                f"{_p('dh12')}{_p('dhm3')}blend=all_mode=lighten,boxblur=lr=5:lp=1:cr=0:cp=0,"
+                f"lutyuv=y='clip((val-236)*255/15,0,255)':u=128:v=128,"
+                f"rotate=0.28:fillcolor=white,scale=460:260:flags=bilinear{_p('dh_out')}"
+            )
+
+            parts.append(f"{_p('da_out')}{_p('db_out')}blend=all_mode=darken{_p('dab')}")
+            parts.append(f"{_p('dab')}{_p('dh_out')}blend=all_mode=darken,format=gbrp{_p('d_sm')}")
+            parts.append(f"{_p('d_sm')}{_p('d_base')}scale2ref=flags=bilinear{_p('d_full')}{_p('d_bref')}")
+            parts.append(f"{_p('d_bref')}format=gbrp{_p('d_brgb')}")
+            parts.append(f"{_p('d_brgb')}{_p('d_full')}blend=all_mode=multiply:all_opacity={dust_op:.3f}{_p('d_out')}")
+            cur_pad = _p("d_out")
+
+        tail_chain = ",".join(tail_nodes)
+        if tail_chain:
+            parts.append(f"{cur_pad}{tail_chain}{output_pad}")
         else:
             parts.append(f"{cur_pad}null{output_pad}")
 
@@ -719,7 +757,7 @@ def build_filter_graph(
         )
 
     # Pure linear chain (no Bloom/FilmDust split overhead)
-    all_nodes = pre_nodes + post_nodes
+    all_nodes = pre_nodes + post_nodes + tail_nodes
     if pad_prefix or input_pad != "[0:v]" or output_pad != "[vout]":
         chain = ",".join(all_nodes) if all_nodes else "null"
         return FilterGraphResult(
@@ -960,6 +998,7 @@ def start_preview_render_process(
     src_h: int,
     params: FilterParams,
     is_video: bool,
+    seed_offset: int = 0,
 ) -> tuple[subprocess.Popen[bytes], FilterGraphResult]:
     """
     Launch an FFmpeg subprocess rendering the preview frame to BMP bytes on stdout.
@@ -973,6 +1012,7 @@ def start_preview_render_process(
         render_w=base_w,
         render_h=base_h,
         for_export=False,
+        seed_offset=seed_offset,
     )
 
     cmd = [ffmpeg_manager.get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(base_frame_path)]

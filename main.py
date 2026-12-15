@@ -1621,6 +1621,7 @@ class PreviewRenderWorker(QtCore.QThread):
         src_h: int,
         params: FilterParams,
         is_video: bool,
+        seed_offset: int = 0,
     ) -> None:
         super().__init__()
         self.seq = seq
@@ -1631,6 +1632,7 @@ class PreviewRenderWorker(QtCore.QThread):
         self.src_h = src_h
         self.params = params
         self.is_video = is_video
+        self.seed_offset = seed_offset
         self._proc: subprocess.Popen[bytes] | None = None
         self._cancelled = False
 
@@ -1653,6 +1655,7 @@ class PreviewRenderWorker(QtCore.QThread):
                 self.src_h,
                 self.params,
                 self.is_video,
+                seed_offset=self.seed_offset,
             )
             out, err = self._proc.communicate(timeout=20)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -3834,6 +3837,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             src_h=self.media_info.height,
             params=render_params,
             is_video=self.media_info.is_video,
+            seed_offset=int(round(self.current_timestamp * 24.0)) if self.media_info.is_video else 0,
         )
         worker.finishedRender.connect(self._on_preview_rendered)
         self._render_worker = worker

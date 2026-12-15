@@ -19,6 +19,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sin
 
 /**
@@ -40,7 +41,8 @@ object LoFiBitmapEngine {
         srcFullHeight: Int = source.height,
         frameIndex: Int = 0,
         videoTimeSec: Float? = null,
-        isVideoExport: Boolean = false
+        isVideoExport: Boolean = false,
+        skipPostOverlays: Boolean = false
     ): RenderStats {
         val t0 = System.nanoTime()
         val p = rawParams.clamped()
@@ -289,13 +291,6 @@ object LoFiBitmapEngine {
             active += "Bloom"
         }
 
-        // 9b. Procedural Film Dust / Projector Specks & Fine Lint Hair
-        if (p.filmDust > 0.005f) {
-            val dustSeed = (frameIndex.toLong() + 1L) * 7919L + 1337L
-            drawFilmDust(canvas, w, h, p.filmDust, dustSeed)
-            active += "FilmDust(${"%.2f".format(p.filmDust)})"
-        }
-
         // 10. Vignette
         if (p.vignetteAngle > 0.005f) {
             val strength = (p.vignetteAngle / 1.15f).coerceIn(0f, 1f)
@@ -315,22 +310,17 @@ object LoFiBitmapEngine {
             active += "Vignette"
         }
 
-        // 11. Custom Free Text Layer (desktop-aligned 4.5% / 5% margins + 1080p normalized font size)
-        if (p.customTextEnabled && p.customTextContent.isNotBlank()) {
-            val inWindow = !isVideoExport || videoTimeSec == null || (
-                (p.customTextStart <= 0f || videoTimeSec >= p.customTextStart) &&
-                    (p.customTextEnd <= p.customTextStart || videoTimeSec <= p.customTextEnd)
-                )
-            if (inWindow) {
-                drawCustomText(canvas, w, h, p)
-                active += "CustomText"
-            }
-        }
-
-        // 12. Bottom-Right Vintage Quartz Date Stamp
-        if (p.dateStampEnabled && p.dateStampText.isNotBlank()) {
-            drawDateStamp(canvas, w, h, p.dateStampText.trim())
-            active += "DateStamp"
+        if (!skipPostOverlays) {
+            drawPostOverlays(
+                canvas = canvas,
+                w = w,
+                h = h,
+                p = p,
+                frameIndex = frameIndex,
+                videoTimeSec = videoTimeSec,
+                isVideoExport = isVideoExport,
+                activeOut = active
+            )
         }
 
         if (p.stepPrintEnabled) {
@@ -341,49 +331,115 @@ object LoFiBitmapEngine {
         return RenderStats(work, elapsedMs, active)
     }
 
+    /**
+     * Renders post-vignette layers right before final output:
+     *   10b. Procedural Film Dust / Projector Specks & Fine Lint Hair (per-frame independent seed)
+     *   11. Custom Free Text Layer
+     *   12. Bottom-Right Vintage Quartz Date Stamp
+     * Exposed so VideoExportEngine can stamp fresh per-frame dust & timed text on every output frame
+     * even when Step-Print reuses the graded base frame across multiple output frames.
+     */
+    fun drawPostOverlays(
+        canvas: Canvas,
+        w: Int,
+        h: Int,
+        p: FilterParams,
+        frameIndex: Int,
+        videoTimeSec: Float?,
+        isVideoExport: Boolean,
+        activeOut: MutableList<String>? = null
+    ) {
+        // 10b. Procedural Film Dust / Projector Specks & Fine Lint Hair (AFTER all blurs, tmix & vignette)
+        if (p.filmDust > 0.005f) {
+            val timeMs = videoTimeSec?.let { (it * 1000f).roundToLong() } ?: 0L
+            val dustSeed = mixFrameSeed(frameIndex, timeMs)
+            drawFilmDust(canvas, w, h, p.filmDust, dustSeed)
+            activeOut?.add("FilmDust(${"%.2f".format(p.filmDust)})")
+        }
+
+        // 11. Custom Free Text Layer (desktop-aligned 4.5% / 5% margins + 1080p normalized font size)
+        if (p.customTextEnabled && p.customTextContent.isNotBlank()) {
+            val inWindow = !isVideoExport || videoTimeSec == null || (
+                (p.customTextStart <= 0f || videoTimeSec >= p.customTextStart) &&
+                    (p.customTextEnd <= p.customTextStart || videoTimeSec <= p.customTextEnd)
+                )
+            if (inWindow) {
+                drawCustomText(canvas, w, h, p)
+                activeOut?.add("CustomText")
+            }
+        }
+
+        // 12. Bottom-Right Vintage Quartz Date Stamp
+        if (p.dateStampEnabled && p.dateStampText.isNotBlank()) {
+            drawDateStamp(canvas, w, h, p.dateStampText.trim())
+            activeOut?.add("DateStamp")
+        }
+    }
+
+    /** SplitMix64 avalanche hash so consecutive frames/timestamps never correlate. */
+    private fun mixFrameSeed(frameIndex: Int, timeMs: Long): Long {
+        var z = (frameIndex.toLong() + 1L) * -7046029254386353131L xor (timeMs * 0x9E3779B97F4A7C15UL.toLong()) xor 0x6A09E667F3BCC908L
+        z = (z xor (z ushr 30)) * -4658895280553007687L
+        z = (z xor (z ushr 27)) * -7723592293110705685L
+        return z xor (z ushr 31)
+    }
+
     private fun drawFilmDust(canvas: Canvas, w: Int, h: Int, intensity: Float, seed: Long) {
         val k = intensity.coerceIn(0f, 1f)
         val rng = Random(seed)
-        val scale = (min(w, h) / 720f).coerceIn(0.45f, 2.5f)
+        // Resolution-proportional unit: per-mille of frame short edge (0.72px @ 720p, 1.08px @ 1080p, 2.16px @ 4K)
+        val unit = (min(w, h) / 1000f).coerceAtLeast(0.45f)
 
-        // 1) Soft-edged semi-transparent dark dust specks & organic micro-blots
-        val speckCount = (6 + k * 42f).roundToInt()
-        val speckPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        for (i in 0 until speckCount) {
+        // 1) Prominent charcoal circular & slightly elliptical specks with dense ink-black core
+        val bigCount = (5 + k * 28f).roundToInt()
+        val bigPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        for (i in 0 until bigCount) {
             val cx = rng.nextFloat() * w
             val cy = rng.nextFloat() * h
-            val r = ((1.2f + rng.nextFloat() * 3.1f) * scale).coerceAtLeast(1.0f)
-            val maxAlpha = ((52f + rng.nextFloat() * 98f) * (0.45f + 0.55f * k)).roundToInt().coerceIn(24, 175)
-            val tintR = 16 + rng.nextInt(14)
-            val tintG = 14 + rng.nextInt(12)
-            val tintB = 12 + rng.nextInt(10)
+            val r = ((2.4f + rng.nextFloat() * 4.4f) * unit).coerceAtLeast(1.8f)
+            val coreAlpha = ((148f + rng.nextFloat() * 96f) * (0.58f + 0.42f * k)).roundToInt().coerceIn(95, 245)
+            val tintR = 10 + rng.nextInt(14)
+            val tintG = 9 + rng.nextInt(12)
+            val tintB = 8 + rng.nextInt(10)
 
-            speckPaint.shader = RadialGradient(
+            bigPaint.shader = RadialGradient(
                 cx,
                 cy,
                 r,
                 intArrayOf(
-                    Color.argb(maxAlpha, tintR, tintG, tintB),
-                    Color.argb((maxAlpha * 0.48f).roundToInt(), tintR, tintG, tintB),
+                    Color.argb(coreAlpha, tintR, tintG, tintB),
+                    Color.argb((coreAlpha * 0.86f).roundToInt(), tintR, tintG, tintB),
                     Color.TRANSPARENT
                 ),
-                floatArrayOf(0f, 0.58f, 1f),
+                floatArrayOf(0f, 0.62f, 1f),
                 Shader.TileMode.CLAMP
             )
-            // Slight elliptical irregularity for organic dust feel
-            val sx = 0.72f + rng.nextFloat() * 0.65f
-            val sy = 0.72f + rng.nextFloat() * 0.65f
+            val sx = 0.68f + rng.nextFloat() * 0.68f
+            val sy = 0.68f + rng.nextFloat() * 0.68f
             canvas.save()
             canvas.translate(cx, cy)
             canvas.rotate(rng.nextFloat() * 180f)
             canvas.scale(sx, sy)
             canvas.translate(-cx, -cy)
-            canvas.drawCircle(cx, cy, r, speckPaint)
+            canvas.drawCircle(cx, cy, r, bigPaint)
             canvas.restore()
         }
 
-        // 2) Occasional fine short curved lint / hair fibers
-        val hairCount = (k * 4.2f).roundToInt() + if (rng.nextFloat() < k * 0.65f) 1 else 0
+        // 2) Fine crisp dark micro-specks (solid anti-aliased dots so HD/H.264 preserves them cleanly)
+        val fineCount = (10 + k * 62f).roundToInt()
+        val finePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        for (i in 0 until fineCount) {
+            val cx = rng.nextFloat() * w
+            val cy = rng.nextFloat() * h
+            val r = ((1.2f + rng.nextFloat() * 1.9f) * unit).coerceAtLeast(1.1f)
+            val alpha = ((118f + rng.nextFloat() * 112f) * (0.52f + 0.48f * k)).roundToInt().coerceIn(75, 236)
+            val shade = 10 + rng.nextInt(18)
+            finePaint.color = Color.argb(alpha, shade, shade - 1, shade - 2)
+            canvas.drawCircle(cx, cy, r, finePaint)
+        }
+
+        // 3) Fine short curved charcoal lint / hair fibers
+        val hairCount = (1 + (k * 6.5f).roundToInt()).coerceAtLeast(if (k >= 0.08f) 1 else 0)
         if (hairCount > 0) {
             val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
@@ -393,17 +449,17 @@ object LoFiBitmapEngine {
             for (i in 0 until hairCount) {
                 val x0 = rng.nextFloat() * w
                 val y0 = rng.nextFloat() * h
-                val len = (14f + rng.nextFloat() * 30f) * scale
+                val len = (18f + rng.nextFloat() * 36f) * unit
                 val angle = rng.nextFloat() * (2.0 * PI)
                 val x2 = x0 + (cos(angle) * len).toFloat()
                 val y2 = y0 + (sin(angle) * len).toFloat()
-                val bend = (rng.nextFloat() - 0.5f) * len * 0.75f
+                val bend = (rng.nextFloat() - 0.5f) * len * 0.85f
                 val mx = (x0 + x2) * 0.5f - (sin(angle) * bend).toFloat()
                 val my = (y0 + y2) * 0.5f + (cos(angle) * bend).toFloat()
 
-                val alpha = ((46f + rng.nextFloat() * 68f) * (0.45f + 0.55f * k)).roundToInt().coerceIn(22, 130)
-                hairPaint.color = Color.argb(alpha, 22, 18, 16)
-                hairPaint.strokeWidth = ((0.75f + rng.nextFloat() * 0.85f) * scale).coerceAtLeast(0.8f)
+                val alpha = ((132f + rng.nextFloat() * 102f) * (0.55f + 0.45f * k)).roundToInt().coerceIn(90, 238)
+                hairPaint.color = Color.argb(alpha, 16, 14, 12)
+                hairPaint.strokeWidth = ((1.15f + rng.nextFloat() * 1.15f) * unit).coerceAtLeast(1.15f)
 
                 path.reset()
                 path.moveTo(x0, y0)

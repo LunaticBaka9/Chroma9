@@ -213,7 +213,8 @@ object VideoExportEngine {
                                 srcFullHeight = srcH,
                                 frameIndex = outIdx,
                                 videoTimeSec = tSec.toFloat(),
-                                isVideoExport = true
+                                isVideoExport = true,
+                                skipPostOverlays = true
                             ).bitmap
                             if (frameToGrade !== rendered) frameToGrade.recycle()
                             cachedBlendedBitmap?.recycle()
@@ -225,6 +226,17 @@ object VideoExportEngine {
                     val surfaceCanvas = inputSurface.lockCanvas(null)
                     try {
                         surfaceCanvas.drawBitmap(frameBmp, 0f, 0f, null)
+                        // Stamp per-frame Film Dust + CustomText + DateStamp on EVERY output frame
+                        // so dust jumps randomly even across Step-Print repeated frames!
+                        LoFiBitmapEngine.drawPostOverlays(
+                            canvas = surfaceCanvas,
+                            w = outW,
+                            h = outH,
+                            p = frameParams,
+                            frameIndex = outIdx,
+                            videoTimeSec = tSec.toFloat(),
+                            isVideoExport = true
+                        )
                     } finally {
                         inputSurface.unlockCanvasAndPost(surfaceCanvas)
                     }
