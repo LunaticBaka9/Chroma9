@@ -74,6 +74,7 @@ fun PremiereTimelineTrack(
     onSplitAtPlayhead: () -> Unit,
     onAddAtPlayhead: () -> Unit,
     onDeleteSelected: () -> Unit,
+    onSegmentDragFinished: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!activeItem.isVideo || activeItem.durationMs <= 0L) return
@@ -295,6 +296,7 @@ fun PremiereTimelineTrack(
                         val curOnTrim by rememberUpdatedState(onTrimSegment)
                         val curOnMove by rememberUpdatedState(onMoveSegment)
                         val curOnSelect by rememberUpdatedState(onSelectSegment)
+                        val curOnDragEnd by rememberUpdatedState(onSegmentDragFinished)
                         var dragAccumStart by remember(seg.id) { mutableLongStateOf(seg.startMs) }
                         var dragAccumEnd by remember(seg.id) { mutableLongStateOf(seg.endMs) }
 
@@ -330,7 +332,8 @@ fun PremiereTimelineTrack(
                                                     val dMs = ((dragAmount / trackW) * curDur).roundToLong()
                                                     dragAccumStart += dMs
                                                     curOnMove(curSeg.id, snapToPlayhead(dragAccumStart))
-                                                }
+                                                },
+                                                onDragEnd = { curOnDragEnd() }
                                             )
                                         },
                                     contentAlignment = Alignment.Center
@@ -362,7 +365,8 @@ fun PremiereTimelineTrack(
                                                     val dMs = ((dragAmount / trackW) * curDur).roundToLong()
                                                     dragAccumStart += dMs
                                                     curOnTrim(curSeg.id, snapToPlayhead(dragAccumStart), curSeg.endMs)
-                                                }
+                                                },
+                                                onDragEnd = { curOnDragEnd() }
                                             )
                                         },
                                     contentAlignment = Alignment.CenterStart
@@ -393,7 +397,8 @@ fun PremiereTimelineTrack(
                                                     val dMs = ((dragAmount / trackW) * curDur).roundToLong()
                                                     dragAccumEnd += dMs
                                                     curOnTrim(curSeg.id, curSeg.startMs, snapToPlayhead(dragAccumEnd))
-                                                }
+                                                },
+                                                onDragEnd = { curOnDragEnd() }
                                             )
                                         },
                                     contentAlignment = Alignment.CenterEnd

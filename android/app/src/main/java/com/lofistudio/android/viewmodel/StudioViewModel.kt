@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lofistudio.android.engine.LoFiBitmapEngine
 import com.lofistudio.android.engine.MediaStoreExporter
+import com.lofistudio.android.model.EditSnapshot
 import com.lofistudio.android.model.FilterParams
 import com.lofistudio.android.model.MediaItemState
 import com.lofistudio.android.model.Presets
@@ -53,7 +54,10 @@ data class StudioUiState(
     val exportStatusText: String = "",
     val statusMessage: String = "点击顶部「+ 导入」选择图片或视频，或载入示例图体验实时调色",
     val globalTemplateParams: FilterParams = FilterParams(),
-    val globalTemplateKey: String? = "neutral"
+    val globalTemplateKey: String? = "neutral",
+    val globalUndoStack: List<EditSnapshot> = emptyList(),
+    val globalRedoStack: List<EditSnapshot> = emptyList(),
+    val hasPendingHistory: Boolean = false
 ) {
     val activeItem: MediaItemState?
         get() = mediaItems.firstOrNull { it.id == activeItemId }
@@ -63,9 +67,20 @@ data class StudioUiState(
 
     val activePresetKey: String?
         get() = activeItem?.activeEditPresetKey ?: globalTemplateKey
+
+    val canUndo: Boolean
+        get() = (activeItem?.canUndo ?: globalUndoStack.isNotEmpty()) || hasPendingHistory
+
+    val canRedo: Boolean
+        get() = activeItem?.canRedo ?: globalRedoStack.isNotEmpty()
 }
 
 class StudioViewModel : ViewModel() {
+
+    companion object {
+        private const val MAX_HISTORY_DEPTH = 40
+        private const val HISTORY_COALESCE_MS = 400L
+    }
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -73,6 +88,186 @@ class StudioViewModel : ViewModel() {
     private var renderJob: Job? = null
     private var decodeJob: Job? = null
     private var exportJob: Job? = null
+    private var historyCommitJob: Job? = null
+    private var pendingBeforeSnapshot: EditSnapshot? = null
+    private var pendingTargetItemId: String? = null
+
+    private fun currentSnapshotOf(st: StudioUiState, itemId: String? = st.activeItemId): EditSnapshot {
+        val item = itemId?.let { id -> st.mediaItems.firstOrNull { it.id == id } }
+        return item?.toEditSnapshot() ?: EditSnapshot(
+            params = st.globalTemplateParams,
+            presetKey = st.globalTemplateKey,
+            segmentedMode = false,
+            segments = emptyList(),
+            selectedSegmentId = null
+        )
+    }
+
+    private fun pushSnapshot(
+        st: StudioUiState,
+        before: EditSnapshot,
+        targetItemId: String? = st.activeItemId
+    ): StudioUiState {
+        val after = currentSnapshotOf(st, targetItemId)
+        if (before == after) return st.copy(hasPendingHistory = false)
+        return if (targetItemId != null) {
+            st.copy(
+                mediaItems = st.mediaItems.map { item ->
+                    if (item.id == targetItemId) {
+                        val nextUndo = (item.undoStack + before).takeLast(MAX_HISTORY_DEPTH)
+                        item.copy(undoStack = nextUndo, redoStack = emptyList())
+                    } else item
+                },
+                hasPendingHistory = false
+            )
+        } else {
+            val nextUndo = (st.globalUndoStack + before).takeLast(MAX_HISTORY_DEPTH)
+            st.copy(
+                globalUndoStack = nextUndo,
+                globalRedoStack = emptyList(),
+                hasPendingHistory = false
+            )
+        }
+    }
+
+    /** Captures the pre-drag snapshot once at the start of a continuous edit and schedules a 400ms coalesced commit. */
+    private fun capturePendingBeforeIfNeeded() {
+        val st = _uiState.value
+        if (pendingBeforeSnapshot == null || pendingTargetItemId != st.activeItemId) {
+            if (pendingBeforeSnapshot != null) {
+                commitPendingHistory()
+            }
+            val fresh = _uiState.value
+            pendingBeforeSnapshot = currentSnapshotOf(fresh, fresh.activeItemId)
+            pendingTargetItemId = fresh.activeItemId
+        }
+    }
+
+    private fun scheduleHistoryCommit() {
+        historyCommitJob?.cancel()
+        historyCommitJob = viewModelScope.launch {
+            delay(HISTORY_COALESCE_MS)
+            commitPendingHistory()
+        }
+    }
+
+    /** Flushes any pending continuous slider/timeline drag into a single Undo entry immediately. */
+    fun commitPendingHistory() {
+        historyCommitJob?.cancel()
+        historyCommitJob = null
+        val before = pendingBeforeSnapshot ?: run {
+            if (_uiState.value.hasPendingHistory) {
+                _uiState.update { it.copy(hasPendingHistory = false) }
+            }
+            return
+        }
+        val targetId = pendingTargetItemId
+        pendingBeforeSnapshot = null
+        pendingTargetItemId = null
+        _uiState.update { st -> pushSnapshot(st, before, targetId) }
+    }
+
+    fun undo() {
+        commitPendingHistory()
+        val st = _uiState.value
+        val activeId = st.activeItemId
+        if (activeId != null) {
+            val active = st.activeItem ?: return
+            if (active.undoStack.isEmpty()) return
+            val prev = active.undoStack.last()
+            val current = active.toEditSnapshot()
+            val nextUndo = active.undoStack.dropLast(1)
+            val nextRedo = (active.redoStack + current).takeLast(MAX_HISTORY_DEPTH)
+            _uiState.update { s ->
+                s.copy(
+                    mediaItems = s.mediaItems.map { item ->
+                        if (item.id == activeId) {
+                            item.copy(
+                                params = prev.params,
+                                presetKey = prev.presetKey,
+                                segmentedMode = prev.segmentedMode,
+                                segments = prev.segments,
+                                selectedSegmentId = prev.selectedSegmentId,
+                                exported = false,
+                                undoStack = nextUndo,
+                                redoStack = nextRedo
+                            )
+                        } else item
+                    },
+                    hasPendingHistory = false,
+                    statusMessage = "已撤销（剩余可撤销 ${nextUndo.size} 步）"
+                )
+            }
+            schedulePreviewRender(debounceMs = 0L)
+        } else {
+            if (st.globalUndoStack.isEmpty()) return
+            val prev = st.globalUndoStack.last()
+            val current = currentSnapshotOf(st, null)
+            val nextUndo = st.globalUndoStack.dropLast(1)
+            val nextRedo = (st.globalRedoStack + current).takeLast(MAX_HISTORY_DEPTH)
+            _uiState.update { s ->
+                s.copy(
+                    globalTemplateParams = prev.params,
+                    globalTemplateKey = prev.presetKey,
+                    globalUndoStack = nextUndo,
+                    globalRedoStack = nextRedo,
+                    hasPendingHistory = false,
+                    statusMessage = "已撤销（剩余可撤销 ${nextUndo.size} 步）"
+                )
+            }
+        }
+    }
+
+    fun redo() {
+        commitPendingHistory()
+        val st = _uiState.value
+        val activeId = st.activeItemId
+        if (activeId != null) {
+            val active = st.activeItem ?: return
+            if (active.redoStack.isEmpty()) return
+            val next = active.redoStack.last()
+            val current = active.toEditSnapshot()
+            val nextRedo = active.redoStack.dropLast(1)
+            val nextUndo = (active.undoStack + current).takeLast(MAX_HISTORY_DEPTH)
+            _uiState.update { s ->
+                s.copy(
+                    mediaItems = s.mediaItems.map { item ->
+                        if (item.id == activeId) {
+                            item.copy(
+                                params = next.params,
+                                presetKey = next.presetKey,
+                                segmentedMode = next.segmentedMode,
+                                segments = next.segments,
+                                selectedSegmentId = next.selectedSegmentId,
+                                exported = false,
+                                undoStack = nextUndo,
+                                redoStack = nextRedo
+                            )
+                        } else item
+                    },
+                    hasPendingHistory = false,
+                    statusMessage = "已重做（剩余可重做 ${nextRedo.size} 步）"
+                )
+            }
+            schedulePreviewRender(debounceMs = 0L)
+        } else {
+            if (st.globalRedoStack.isEmpty()) return
+            val next = st.globalRedoStack.last()
+            val current = currentSnapshotOf(st, null)
+            val nextRedo = st.globalRedoStack.dropLast(1)
+            val nextUndo = (st.globalUndoStack + current).takeLast(MAX_HISTORY_DEPTH)
+            _uiState.update { s ->
+                s.copy(
+                    globalTemplateParams = next.params,
+                    globalTemplateKey = next.presetKey,
+                    globalUndoStack = nextUndo,
+                    globalRedoStack = nextRedo,
+                    hasPendingHistory = false,
+                    statusMessage = "已重做（剩余可重做 ${nextRedo.size} 步）"
+                )
+            }
+        }
+    }
 
     fun importUris(context: Context, uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -174,6 +369,7 @@ class StudioViewModel : ViewModel() {
 
     fun selectItem(context: Context, itemId: String) {
         if (_uiState.value.activeItemId == itemId && _uiState.value.originalBitmap != null) return
+        commitPendingHistory()
         _uiState.update { it.copy(activeItemId = itemId) }
         loadPreviewForItem(context.applicationContext, itemId)
     }
@@ -202,50 +398,66 @@ class StudioViewModel : ViewModel() {
     }
 
     fun resetCurrentItem() {
+        commitPendingHistory()
+        val before = currentSnapshotOf(_uiState.value)
         val active = _uiState.value.activeItem
         if (active == null) {
-            _uiState.update {
-                it.copy(
-                    globalTemplateParams = FilterParams(),
-                    globalTemplateKey = "neutral",
-                    statusMessage = "已重置默认参数"
+            _uiState.update { st ->
+                pushSnapshot(
+                    st.copy(
+                        globalTemplateParams = FilterParams(),
+                        globalTemplateKey = "neutral",
+                        statusMessage = "已重置默认参数"
+                    ),
+                    before,
+                    null
                 )
             }
             return
         }
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == active.id) {
                         item.copy(
                             params = FilterParams(),
                             baselineParams = FilterParams(),
-                            presetKey = "neutral"
+                            presetKey = "neutral",
+                            segmentedMode = false,
+                            segments = emptyList(),
+                            selectedSegmentId = null
                         )
                     } else item
                 },
                 bypassEnabled = false,
                 statusMessage = "已将「${active.displayName}」重置为原片默认"
             )
+            pushSnapshot(updated, before, active.id)
         }
         schedulePreviewRender(debounceMs = 0L)
     }
 
     fun applyPreset(presetKey: String) {
         val template = Presets.BY_KEY[presetKey] ?: return
+        commitPendingHistory()
+        val before = currentSnapshotOf(_uiState.value)
         val activeId = _uiState.value.activeItemId
         if (activeId == null) {
-            _uiState.update {
-                it.copy(
-                    globalTemplateParams = template.params,
-                    globalTemplateKey = template.key,
-                    statusMessage = "已预设模板「${template.shortLabel}」，导入素材后将自动应用"
+            _uiState.update { st ->
+                pushSnapshot(
+                    st.copy(
+                        globalTemplateParams = template.params,
+                        globalTemplateKey = template.key,
+                        statusMessage = "已预设模板「${template.shortLabel}」，导入素材后将自动应用"
+                    ),
+                    before,
+                    null
                 )
             }
             return
         }
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == activeId) {
                         val baseItemParams = item.activeEditParams
@@ -291,6 +503,7 @@ class StudioViewModel : ViewModel() {
                 bypassEnabled = false,
                 statusMessage = "已套用「${template.shortLabel}」"
             )
+            pushSnapshot(updated, before, activeId)
         }
         schedulePreviewRender(debounceMs = 0L)
     }
@@ -308,18 +521,34 @@ class StudioViewModel : ViewModel() {
     }
 
     fun updateParams(debounceMs: Long = 120L, transform: (FilterParams) -> FilterParams) {
+        val isDiscrete = debounceMs == 0L
+        var discreteBefore: EditSnapshot? = null
+        if (isDiscrete) {
+            commitPendingHistory()
+            discreteBefore = currentSnapshotOf(_uiState.value)
+        } else {
+            capturePendingBeforeIfNeeded()
+        }
+
         val activeId = _uiState.value.activeItemId
         if (activeId == null) {
             _uiState.update { st ->
-                st.copy(
+                val updated = st.copy(
                     globalTemplateParams = transform(st.globalTemplateParams).clamped(),
-                    globalTemplateKey = null
+                    globalTemplateKey = null,
+                    hasPendingHistory = !isDiscrete
                 )
+                if (isDiscrete && discreteBefore != null) {
+                    pushSnapshot(updated, discreteBefore, null)
+                } else {
+                    updated
+                }
             }
+            if (!isDiscrete) scheduleHistoryCommit()
             return
         }
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == activeId) {
                         if (item.isVideo && item.segmentedMode && item.selectedSegmentId != null) {
@@ -336,12 +565,22 @@ class StudioViewModel : ViewModel() {
                                 }
                             )
                         } else {
-                            item.copy(params = transform(item.params).clamped())
+                            item.copy(
+                                params = transform(item.params).clamped(),
+                                presetKey = null
+                            )
                         }
                     } else item
-                }
+                },
+                hasPendingHistory = !isDiscrete
             )
+            if (isDiscrete && discreteBefore != null) {
+                pushSnapshot(updated, discreteBefore, activeId)
+            } else {
+                updated
+            }
         }
+        if (!isDiscrete) scheduleHistoryCommit()
         schedulePreviewRender(debounceMs = debounceMs)
     }
 
@@ -405,9 +644,11 @@ class StudioViewModel : ViewModel() {
     fun toggleSegmentedMode(enabled: Boolean) {
         val active = _uiState.value.activeItem ?: return
         if (!active.isVideo) return
+        commitPendingHistory()
+        val before = currentSnapshotOf(_uiState.value, active.id)
         val dur = active.durationMs.coerceAtLeast(TimelineSegment.MIN_DURATION_MS)
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == active.id) {
                         val nextSegs = if (enabled && item.segments.isEmpty()) {
@@ -436,6 +677,7 @@ class StudioViewModel : ViewModel() {
                     "已切回全局模式：滤镜作用于整段视频 (0%~100%)"
                 }
             )
+            pushSnapshot(updated, before, active.id)
         }
         schedulePreviewRender(debounceMs = 0L)
     }
@@ -476,6 +718,7 @@ class StudioViewModel : ViewModel() {
         val clampedEnd = rawEndMs.coerceIn((clampedStart + TimelineSegment.MIN_DURATION_MS).coerceAtMost(rightBound), rightBound)
         if (clampedEnd - clampedStart < TimelineSegment.MIN_DURATION_MS) return
 
+        capturePendingBeforeIfNeeded()
         _uiState.update { st ->
             st.copy(
                 mediaItems = st.mediaItems.map { item ->
@@ -486,9 +729,11 @@ class StudioViewModel : ViewModel() {
                             }.sortedBy { it.startMs }
                         )
                     } else item
-                }
+                },
+                hasPendingHistory = true
             )
         }
+        scheduleHistoryCommit()
         schedulePreviewRender(debounceMs = 80L)
     }
 
@@ -508,6 +753,7 @@ class StudioViewModel : ViewModel() {
         val clampedStart = rawNewStartMs.coerceIn(leftBound, maxStart)
         val clampedEnd = (clampedStart + span).coerceAtMost(rightBound)
 
+        capturePendingBeforeIfNeeded()
         _uiState.update { st ->
             st.copy(
                 mediaItems = st.mediaItems.map { item ->
@@ -518,9 +764,11 @@ class StudioViewModel : ViewModel() {
                             }.sortedBy { it.startMs }
                         )
                     } else item
-                }
+                },
+                hasPendingHistory = true
             )
         }
+        scheduleHistoryCommit()
         schedulePreviewRender(debounceMs = 80L)
     }
 
@@ -537,6 +785,8 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "播放头太靠近分段边缘，每段至少需保留 0.2 秒") }
             return
         }
+        commitPendingHistory()
+        val before = currentSnapshotOf(_uiState.value, active.id)
         val left = hit.copy(endMs = ph)
         val right = TimelineSegment(
             startMs = ph,
@@ -547,17 +797,18 @@ class StudioViewModel : ViewModel() {
             colorArgb = hit.colorArgb
         )
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == active.id) {
-                        val updated = item.segments
+                        val updatedSegs = item.segments
                             .flatMap { if (it.id == hit.id) listOf(left, right) else listOf(it) }
                             .sortedBy { it.startMs }
-                        item.copy(segments = updated, selectedSegmentId = right.id)
+                        item.copy(segments = updatedSegs, selectedSegmentId = right.id)
                     } else item
                 },
                 statusMessage = "已在 ${"%.1f".format(ph / 1000f)}s 处剪切分段，现可单独切换右侧分段预设"
             )
+            pushSnapshot(updated, before, active.id)
         }
         schedulePreviewRender(debounceMs = 0L)
     }
@@ -581,6 +832,8 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "空白区间过窄，无法新增分段") }
             return
         }
+        commitPendingHistory()
+        val before = currentSnapshotOf(_uiState.value, active.id)
         val newSeg = TimelineSegment(
             startMs = leftBound,
             endMs = rightBound,
@@ -588,7 +841,7 @@ class StudioViewModel : ViewModel() {
             presetKey = active.activeEditPresetKey
         )
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == active.id) {
                         item.copy(
@@ -599,6 +852,7 @@ class StudioViewModel : ViewModel() {
                 },
                 statusMessage = "已补充新滤镜分段 (${"%.1f".format(leftBound / 1000f)}s ~ ${"%.1f".format(rightBound / 1000f)}s)"
             )
+            pushSnapshot(updated, before, active.id)
         }
         schedulePreviewRender(debounceMs = 0L)
     }
@@ -607,8 +861,10 @@ class StudioViewModel : ViewModel() {
         val active = _uiState.value.activeItem ?: return
         val selId = active.selectedSegmentId ?: return
         if (!active.isVideo || !active.segmentedMode) return
+        commitPendingHistory()
+        val before = currentSnapshotOf(_uiState.value, active.id)
         _uiState.update { st ->
-            st.copy(
+            val updated = st.copy(
                 mediaItems = st.mediaItems.map { item ->
                     if (item.id == active.id) {
                         val rem = item.segments.filterNot { it.id == selId }
@@ -617,6 +873,7 @@ class StudioViewModel : ViewModel() {
                 },
                 statusMessage = "已删除选中分段（空白区间将保留原片）"
             )
+            pushSnapshot(updated, before, active.id)
         }
         schedulePreviewRender(debounceMs = 0L)
     }

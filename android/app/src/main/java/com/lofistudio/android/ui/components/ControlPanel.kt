@@ -38,6 +38,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +58,8 @@ import com.lofistudio.android.ui.theme.LoFiColors
 import com.lofistudio.android.viewmodel.ControlTab
 import kotlin.math.roundToInt
 
+private val LocalHistoryCommit = compositionLocalOf<() -> Unit> { {} }
+
 @Composable
 fun ControlPanel(
     params: FilterParams,
@@ -65,8 +69,10 @@ fun ControlPanel(
     onSelectTab: (ControlTab) -> Unit,
     onUpdateParams: (Long, (FilterParams) -> FilterParams) -> Unit,
     onQuickCustomText: (String) -> Unit,
+    onCommitHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    CompositionLocalProvider(LocalHistoryCommit provides onCommitHistory) {
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -363,6 +369,7 @@ fun ControlPanel(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -639,6 +646,7 @@ private fun FloatParamSlider(
     onValueChange: (Float) -> Unit
 ) {
     var showEditDialog by remember { mutableStateOf(false) }
+    val commitHistory = LocalHistoryCommit.current
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -669,6 +677,7 @@ private fun FloatParamSlider(
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onValueChange,
+            onValueChangeFinished = commitHistory,
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = LoFiColors.AccentTeal,
@@ -690,6 +699,7 @@ private fun FloatParamSlider(
             onConfirm = { raw ->
                 raw.toFloatOrNull()?.let { parsed ->
                     onValueChange(parsed.coerceIn(range.start, range.endInclusive))
+                    commitHistory()
                 }
                 showEditDialog = false
             }
@@ -706,6 +716,7 @@ private fun IntParamSlider(
     onValueChange: (Int) -> Unit
 ) {
     var showEditDialog by remember { mutableStateOf(false) }
+    val commitHistory = LocalHistoryCommit.current
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -736,6 +747,7 @@ private fun IntParamSlider(
         Slider(
             value = value.coerceIn(range.first, range.last).toFloat(),
             onValueChange = { onValueChange(it.roundToInt().coerceIn(range.first, range.last)) },
+            onValueChangeFinished = commitHistory,
             valueRange = range.first.toFloat()..range.last.toFloat(),
             colors = SliderDefaults.colors(
                 thumbColor = LoFiColors.AccentTeal,
@@ -757,6 +769,7 @@ private fun IntParamSlider(
             onConfirm = { raw ->
                 raw.toFloatOrNull()?.let { parsed ->
                     onValueChange(parsed.roundToInt().coerceIn(range.first, range.last))
+                    commitHistory()
                 }
                 showEditDialog = false
             }

@@ -147,6 +147,11 @@ DARK_STYLESHEET = """
     background-color: #283040;
     border-color: #4CC9B0;
 }
+#MainRoot QPushButton#StripBtn:disabled {
+    background-color: #151921;
+    border-color: #222733;
+    color: #525C6E;
+}
 #MainRoot QPushButton#StripAmberBtn {
     background-color: #9C6228;
     border: 1px solid #D1883C;
@@ -766,9 +771,65 @@ def format_time(sec: float) -> str:
     return f"{m:02d}:{s:04.1f}"
 
 
+MAX_HISTORY_DEPTH = 40
+
+
+@dataclass
+class EditSnapshot:
+    """Complete undo/redo snapshot of a media item's grading params, preset tag, and PR timeline segments."""
+
+    params: FilterParams
+    preset_key: str | None
+    segmented_mode: bool
+    segments: list[TimelineSegment]
+    selected_segment_id: str | None
+
+    def clone(self) -> "EditSnapshot":
+        return EditSnapshot(
+            params=self.params.copy(),
+            preset_key=self.preset_key,
+            segmented_mode=self.segmented_mode,
+            segments=[
+                TimelineSegment(
+                    id=s.id,
+                    start_ms=s.start_ms,
+                    end_ms=s.end_ms,
+                    params=s.params.copy(),
+                    preset_key=s.preset_key,
+                    label=s.label,
+                    color_hex=s.color_hex,
+                )
+                for s in self.segments
+            ],
+            selected_segment_id=self.selected_segment_id,
+        )
+
+    def same_as(self, other: "EditSnapshot") -> bool:
+        if (
+            self.preset_key != other.preset_key
+            or self.segmented_mode != other.segmented_mode
+            or self.selected_segment_id != other.selected_segment_id
+            or self.params.to_dict() != other.params.to_dict()
+            or len(self.segments) != len(other.segments)
+        ):
+            return False
+        for a, b in zip(self.segments, other.segments):
+            if (
+                a.id != b.id
+                or a.start_ms != b.start_ms
+                or a.end_ms != b.end_ms
+                or a.preset_key != b.preset_key
+                or a.label != b.label
+                or a.color_hex != b.color_hex
+                or a.params.to_dict() != b.params.to_dict()
+            ):
+                return False
+        return True
+
+
 @dataclass
 class MediaItemState:
-    """Independent per-media grading state, video timestamp, PR timeline segments, batch selection, and export status."""
+    """Independent per-media grading state, video timestamp, PR timeline segments, undo/redo history, batch selection, and export status."""
 
     key: str
     info: engine.MediaInfo
@@ -781,6 +842,8 @@ class MediaItemState:
     segmented_mode: bool = False
     segments: list[TimelineSegment] = field(default_factory=list)
     selected_segment_id: str | None = None
+    undo_stack: list[EditSnapshot] = field(default_factory=list)
+    redo_stack: list[EditSnapshot] = field(default_factory=list)
 
     @property
     def is_modified(self) -> bool:
@@ -1248,6 +1311,8 @@ class ParamSliderRow(QtWidgets.QWidget):
     """Labeled slider with click-to-edit numeric readout pill and reset button."""
 
     valueChanged = QtCore.Signal(float)
+    dragStarted = QtCore.Signal()
+    dragFinished = QtCore.Signal()
 
     def __init__(
         self,
@@ -1301,6 +1366,8 @@ class ParamSliderRow(QtWidgets.QWidget):
         self._slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self._slider.setRange(0, self._ticks)
         self._slider.setToolTip(tooltip)
+        self._slider.sliderPressed.connect(self.dragStarted.emit)
+        self._slider.sliderReleased.connect(self.dragFinished.emit)
         self._slider.valueChanged.connect(self._on_tick_changed)
 
         layout.addLayout(top)
@@ -1329,12 +1396,14 @@ class ParamSliderRow(QtWidgets.QWidget):
         clamped = max(self._min, min(self._max, float(val)))
         if self._decimals == 0:
             clamped = float(int(round(clamped)))
+        self.dragStarted.emit()
         self._value = clamped
         self._val_editor.set_display_value(clamped)
         self._slider.blockSignals(True)
         self._slider.setValue(self._val_to_tick(clamped))
         self._slider.blockSignals(False)
         self.valueChanged.emit(clamped)
+        self.dragFinished.emit()
 
     def value(self) -> float:
         return self._value
@@ -1353,7 +1422,9 @@ class ParamSliderRow(QtWidgets.QWidget):
             self.valueChanged.emit(clamped)
 
     def reset_default(self) -> None:
+        self.dragStarted.emit()
         self.set_value(self._default, silent=False)
+        self.dragFinished.emit()
 
 
 # ---------------------------------------------------------------------------
@@ -1365,6 +1436,8 @@ class PremiereTimelineWidget(QtWidgets.QWidget):
     playheadChanged = QtCore.Signal(int)     # timestamp_ms
     segmentSelected = QtCore.Signal(str)     # segment id
     segmentsChanged = QtCore.Signal()        # emitted after trim/move
+    segmentsDragStarted = QtCore.Signal()    # emitted on press before trim/move
+    segmentsDragFinished = QtCore.Signal()   # emitted on release after trim/move
 
     RULER_H = 22
     TRACK_TOP = 26
@@ -1455,6 +1528,7 @@ class PremiereTimelineWidget(QtWidgets.QWidget):
             if seg:
                 self._orig_start_ms = seg.start_ms
                 self._orig_end_ms = seg.end_ms
+            self.segmentsDragStarted.emit()
             self.segmentSelected.emit(seg_id)
             self.update()
 
@@ -1511,9 +1585,12 @@ class PremiereTimelineWidget(QtWidgets.QWidget):
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
         if self._drag_mode:
+            was_seg_drag = self._drag_mode in ("trim_l", "trim_r", "move")
             self._drag_mode = None
             self._drag_seg_id = None
             self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            if was_seg_drag:
+                self.segmentsDragFinished.emit()
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
@@ -1982,12 +2059,26 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self._seek_debounce.setInterval(180)
         self._seek_debounce.timeout.connect(self._extract_frame_and_render)
 
+        # Undo / Redo history state with 400ms continuous-edit coalescing
+        self._global_undo_stack: list[EditSnapshot] = []
+        self._global_redo_stack: list[EditSnapshot] = []
+        self._pending_history_before: EditSnapshot | None = None
+        self._pending_history_key: str | None = None
+        self._is_dragging_control: bool = False
+        self._restoring_history: bool = False
+        self._history_coalesce_timer = QtCore.QTimer(self)
+        self._history_coalesce_timer.setSingleShot(True)
+        self._history_coalesce_timer.setInterval(400)
+        self._history_coalesce_timer.timeout.connect(self._commit_pending_history)
+
         self._preset_buttons: dict[str, QtWidgets.QPushButton] = {}
         self._sliders: dict[str, ParamSliderRow] = {}
 
         self._build_ui()
+        self._setup_undo_redo_shortcuts()
         self._update_ffmpeg_runtime_ui(self.ffmpeg_info)
-        self._apply_preset("jp_cold_film", render_now=False)
+        self._apply_preset("jp_cold_film", render_now=False, record_history=False)
+        self._update_undo_redo_buttons()
         self.status_bar.showMessage(
             f"FFmpeg 就绪 [{self.ffmpeg_info.source_label} · {self.ffmpeg_info.version}] · 支持多选导入素材，每条独立调色与导出"
         )
@@ -2128,6 +2219,18 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         btn_add.setToolTip("多选导入更多视频或图片到素材列表")
         btn_add.clicked.connect(self._choose_media_files)
 
+        self.btn_undo = QtWidgets.QPushButton("↶ 撤销")
+        self.btn_undo.setObjectName("StripBtn")
+        self.btn_undo.setToolTip("撤销 (Ctrl+Z)")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self._undo)
+
+        self.btn_redo = QtWidgets.QPushButton("↷ 重做")
+        self.btn_redo.setObjectName("StripBtn")
+        self.btn_redo.setToolTip("重做 (Ctrl+Y)")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self._redo)
+
         btn_reset = QtWidgets.QPushButton("↺ 重置当前")
         btn_reset.setObjectName("StripBtn")
         btn_reset.setToolTip("仅重置当前选中素材的参数为默认原片，不影响其他素材")
@@ -2157,7 +2260,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.btn_strip_batch_export.setToolTip("按每条素材各自专属参数批量导出已勾选素材")
         self.btn_strip_batch_export.clicked.connect(self._run_batch_export)
 
-        for b in (btn_add, btn_reset, btn_apply_all, btn_sel_all, btn_remove, btn_clear, self.btn_strip_batch_export):
+        for b in (btn_add, self.btn_undo, self.btn_redo, btn_reset, btn_apply_all, btn_sel_all, btn_remove, btn_clear, self.btn_strip_batch_export):
             lay.addWidget(b)
 
         return bar
@@ -2283,6 +2386,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.pr_timeline.playheadChanged.connect(self._on_pr_playhead_changed)
         self.pr_timeline.segmentSelected.connect(self._on_pr_segment_selected)
         self.pr_timeline.segmentsChanged.connect(self._on_pr_segments_edited)
+        self.pr_timeline.segmentsDragStarted.connect(self._on_control_drag_started)
+        self.pr_timeline.segmentsDragFinished.connect(self._on_control_drag_finished)
         self.pr_timeline.setVisible(False)
         pr_lay.addWidget(self.pr_timeline)
 
@@ -2333,6 +2438,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         tooltip: str = "",
     ) -> ParamSliderRow:
         row = ParamSliderRow(label, min_v, max_v, default_v, step, suffix, decimals, tooltip)
+        row.dragStarted.connect(self._on_control_drag_started)
+        row.dragFinished.connect(self._on_control_drag_finished)
         row.valueChanged.connect(lambda _v, k=key: self._on_param_ui_changed(k))
         self._sliders[key] = row
         container_layout.addWidget(row)
@@ -2724,6 +2831,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.sld_crf = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.sld_crf.setRange(14, 35)
         self.sld_crf.setValue(22)
+        self.sld_crf.sliderPressed.connect(self._on_control_drag_started)
+        self.sld_crf.sliderReleased.connect(self._on_control_drag_finished)
         self.lbl_crf = InlineNumericLabel(
             min_val=14,
             max_val=35,
@@ -3009,6 +3118,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         if key not in self.media_items:
             return
         if self.active_media_key and self.active_media_key != key:
+            self._commit_pending_history()
             self._save_active_state()
 
         st = self.media_items[key]
@@ -3041,11 +3151,13 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             self.pr_timeline_bar.setVisible(False)
 
         self._highlight_active_in_lists(key)
+        self._update_undo_redo_buttons()
         self._extract_frame_and_render()
         self._refresh_ffmpeg_cli_display()
         self.status_bar.showMessage(f"当前素材: {p.name}  [{st.status_tag}]")
 
     def _clear_preview_empty(self) -> None:
+        self._commit_pending_history()
         self.active_media_key = None
         self.media_info = None
         self.current_timestamp = 0.0
@@ -3054,6 +3166,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self.video_bar.setVisible(False)
         self.pr_timeline_bar.setVisible(False)
         self.preview_canvas.set_original(None)
+        self._update_undo_redo_buttons()
         self.preview_canvas.set_processed(None)
         self._refresh_ffmpeg_cli_display()
 
@@ -3168,6 +3281,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
 
     def _reset_current_media_params(self) -> None:
         """Reset ONLY the currently active media item back to Neutral defaults."""
+        self._commit_pending_history()
+        before = self._capture_current_snapshot()
         if not self.active_media_key or self.active_media_key not in self.media_items:
             self._apply_preset("neutral", render_now=False)
             return
@@ -3176,14 +3291,19 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         st.params = neutral.copy()
         st.baseline_params = neutral.copy()
         st.preset_key = "neutral"
+        st.segmented_mode = False
+        st.segments = []
+        st.selected_segment_id = None
         st.exported = False
 
         self.params = neutral.copy()
         self.active_preset_key = "neutral"
         self._sync_ui_from_params(self.params)
         self._highlight_preset_button("neutral")
+        self._refresh_pr_timeline_ui()
         self._refresh_single_item_badge(st.key)
         self._refresh_ffmpeg_cli_display()
+        self._push_undo_snapshot(before)
         self._trigger_preview_render()
         self.status_bar.showMessage(f"已重置当前素材参数为原片默认: {st.info.path.name}")
 
@@ -3342,10 +3462,198 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         else:
             self.lbl_seg_info.setText("全局模式 · 0% ~ 100% 全时长")
 
+    # ------------------------------------------------------------------
+    # Undo / Redo History Engine (Per-Media + 400ms / Drag Coalescing)
+    # ------------------------------------------------------------------
+    def _setup_undo_redo_shortcuts(self) -> None:
+        sc_undo = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Z"), self)
+        sc_undo.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        sc_undo.activated.connect(self._handle_shortcut_undo)
+
+        sc_redo = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Y"), self)
+        sc_redo.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        sc_redo.activated.connect(self._handle_shortcut_redo)
+
+        sc_redo_alt = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+Z"), self)
+        sc_redo_alt.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        sc_redo_alt.activated.connect(self._handle_shortcut_redo)
+        self._undo_shortcuts = (sc_undo, sc_redo, sc_redo_alt)
+
+    def _focused_text_editor(self) -> QtWidgets.QWidget | None:
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
+            if not fw.isReadOnly():
+                return fw
+        if isinstance(fw, QtWidgets.QAbstractSpinBox):
+            le = fw.lineEdit()
+            if le is not None and not le.isReadOnly():
+                return le
+        return None
+
+    def _handle_shortcut_undo(self) -> None:
+        editor = self._focused_text_editor()
+        if editor is not None:
+            editor.undo()  # type: ignore[attr-defined]
+            return
+        self._undo()
+
+    def _handle_shortcut_redo(self) -> None:
+        editor = self._focused_text_editor()
+        if editor is not None:
+            editor.redo()  # type: ignore[attr-defined]
+            return
+        self._redo()
+
+    def _active_history_stacks(self, media_key: str | None = None) -> tuple[list[EditSnapshot], list[EditSnapshot]]:
+        key = media_key if media_key is not None else self.active_media_key
+        if key and key in self.media_items:
+            st = self.media_items[key]
+            return st.undo_stack, st.redo_stack
+        return self._global_undo_stack, self._global_redo_stack
+
+    def _capture_current_snapshot(self) -> EditSnapshot:
+        st = self.media_items.get(self.active_media_key or "")
+        if st is not None:
+            return EditSnapshot(
+                params=st.params.copy(),
+                preset_key=st.preset_key,
+                segmented_mode=st.segmented_mode,
+                segments=st.segments,
+                selected_segment_id=st.selected_segment_id,
+            ).clone()
+        return EditSnapshot(
+            params=self.params.copy(),
+            preset_key=self.active_preset_key,
+            segmented_mode=False,
+            segments=[],
+            selected_segment_id=None,
+        ).clone()
+
+    def _apply_snapshot(self, snap: EditSnapshot) -> None:
+        restored = snap.clone()
+        self._restoring_history = True
+        try:
+            st = self.media_items.get(self.active_media_key or "")
+            if st is not None:
+                st.params = restored.params.copy()
+                st.preset_key = restored.preset_key
+                st.segmented_mode = restored.segmented_mode
+                st.segments = restored.segments
+                st.selected_segment_id = restored.selected_segment_id
+                st.exported = False
+
+                if st.info.is_video and st.segmented_mode and st.selected_segment_id:
+                    sel = next((s for s in st.segments if s.id == st.selected_segment_id), None)
+                    if sel is not None:
+                        self.params = sel.params.copy()
+                        self.active_preset_key = sel.preset_key
+                    else:
+                        self.params = st.params.copy()
+                        self.active_preset_key = st.preset_key
+                else:
+                    self.params = st.params.copy()
+                    self.active_preset_key = st.preset_key
+                self._sync_ui_from_params(self.params)
+                self._highlight_preset_button(self.active_preset_key)
+                self._refresh_pr_timeline_ui()
+                self._refresh_single_item_badge(st.key)
+            else:
+                self.params = restored.params.copy()
+                self.active_preset_key = restored.preset_key
+                self._sync_ui_from_params(self.params)
+                self._highlight_preset_button(self.active_preset_key)
+        finally:
+            self._restoring_history = False
+
+        self._refresh_ffmpeg_cli_display()
+        self._update_undo_redo_buttons()
+        if self.media_info:
+            self._trigger_preview_render()
+
+    def _on_control_drag_started(self) -> None:
+        if self._restoring_history:
+            return
+        self._is_dragging_control = True
+        self._history_coalesce_timer.stop()
+        if self._pending_history_before is None:
+            self._pending_history_before = self._capture_current_snapshot()
+            self._pending_history_key = self.active_media_key
+
+    def _on_control_drag_finished(self) -> None:
+        self._is_dragging_control = False
+        self._commit_pending_history()
+
+    def _push_undo_snapshot(self, before: EditSnapshot, media_key: str | None = None) -> None:
+        if self._restoring_history:
+            return
+        cur = self._capture_current_snapshot()
+        if before.same_as(cur):
+            self._update_undo_redo_buttons()
+            return
+        undo_stack, redo_stack = self._active_history_stacks(media_key)
+        undo_stack.append(before.clone())
+        if len(undo_stack) > MAX_HISTORY_DEPTH:
+            del undo_stack[:-MAX_HISTORY_DEPTH]
+        redo_stack.clear()
+        self._update_undo_redo_buttons()
+
+    def _commit_pending_history(self) -> None:
+        self._history_coalesce_timer.stop()
+        before = self._pending_history_before
+        key = self._pending_history_key
+        self._pending_history_before = None
+        self._pending_history_key = None
+        if before is None or self._restoring_history:
+            return
+        self._push_undo_snapshot(before, media_key=key)
+
+    def _update_undo_redo_buttons(self) -> None:
+        if not hasattr(self, "btn_undo") or not hasattr(self, "btn_redo"):
+            return
+        undo_stack, redo_stack = self._active_history_stacks()
+        has_pending_diff = (
+            self._pending_history_before is not None
+            and not self._pending_history_before.same_as(self._capture_current_snapshot())
+        )
+        self.btn_undo.setEnabled(bool(undo_stack) or has_pending_diff)
+        self.btn_redo.setEnabled(bool(redo_stack))
+
+    def _undo(self) -> None:
+        self._is_dragging_control = False
+        self._commit_pending_history()
+        undo_stack, redo_stack = self._active_history_stacks()
+        if not undo_stack:
+            self._update_undo_redo_buttons()
+            return
+        current = self._capture_current_snapshot()
+        prev = undo_stack.pop()
+        redo_stack.append(current)
+        if len(redo_stack) > MAX_HISTORY_DEPTH:
+            del redo_stack[:-MAX_HISTORY_DEPTH]
+        self._apply_snapshot(prev)
+        self.status_bar.showMessage(f"已撤销（剩余可撤销 {len(undo_stack)} 步）")
+
+    def _redo(self) -> None:
+        self._is_dragging_control = False
+        self._commit_pending_history()
+        undo_stack, redo_stack = self._active_history_stacks()
+        if not redo_stack:
+            self._update_undo_redo_buttons()
+            return
+        current = self._capture_current_snapshot()
+        nxt = redo_stack.pop()
+        undo_stack.append(current)
+        if len(undo_stack) > MAX_HISTORY_DEPTH:
+            del undo_stack[:-MAX_HISTORY_DEPTH]
+        self._apply_snapshot(nxt)
+        self.status_bar.showMessage(f"已重做（剩余可重做 {len(redo_stack)} 步）")
+
     def _on_segmented_mode_toggled(self, checked: bool) -> None:
         st = self.media_items.get(self.active_media_key or "")
         if not st or not st.info.is_video:
             return
+        self._commit_pending_history()
+        before = self._capture_current_snapshot()
         st.segmented_mode = checked
         dur_ms = max(200, int(round(st.info.duration * 1000.0)))
         if checked and not st.segments:
@@ -3365,6 +3673,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self._sync_segment_for_playhead()
         self._refresh_single_item_badge(st.key)
         self._refresh_ffmpeg_cli_display()
+        self._push_undo_snapshot(before)
         self._trigger_preview_render()
         self.status_bar.showMessage(
             "已开启「精确分段滤镜」：拖拽色块边缘裁剪起止点，点击「✂ 播放头剪切」拆分多段不同滤镜"
@@ -3436,6 +3745,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         if ph_ms - hit.start_ms < PremiereTimelineWidget.MIN_SEG_MS or hit.end_ms - ph_ms < PremiereTimelineWidget.MIN_SEG_MS:
             self.status_bar.showMessage("播放头太靠近分段边缘（每段至少需保留 0.2 秒），请移动播放头后再剪切")
             return
+        self._commit_pending_history()
+        before = self._capture_current_snapshot()
         right_seg = TimelineSegment(
             start_ms=ph_ms,
             end_ms=hit.end_ms,
@@ -3454,6 +3765,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         self._highlight_preset_button(self.active_preset_key)
         self._refresh_pr_timeline_ui()
         self._refresh_ffmpeg_cli_display()
+        self._push_undo_snapshot(before)
         self.status_bar.showMessage(f"已在 {format_time(ph_ms/1000)} 处完成剪切，现可为右侧新分段独立切换预设或微调参数")
 
     def _add_segment_at_playhead(self) -> None:
@@ -3475,6 +3787,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         if right_b - left_b < PremiereTimelineWidget.MIN_SEG_MS:
             self.status_bar.showMessage("空白区间过窄，无法插入新分段")
             return
+        self._commit_pending_history()
+        before = self._capture_current_snapshot()
         new_seg = TimelineSegment(
             start_ms=left_b,
             end_ms=right_b,
@@ -3488,16 +3802,20 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
         st.selected_segment_id = new_seg.id
         self._refresh_pr_timeline_ui()
         self._refresh_ffmpeg_cli_display()
+        self._push_undo_snapshot(before)
         self._trigger_preview_render()
 
     def _delete_selected_segment(self) -> None:
         st = self.media_items.get(self.active_media_key or "")
         if not st or not st.info.is_video or not st.segmented_mode or not st.selected_segment_id:
             return
+        self._commit_pending_history()
+        before = self._capture_current_snapshot()
         st.segments = [s for s in st.segments if s.id != st.selected_segment_id]
         st.selected_segment_id = st.segments[0].id if st.segments else None
         self._refresh_pr_timeline_ui()
         self._refresh_ffmpeg_cli_display()
+        self._push_undo_snapshot(before)
         self._trigger_preview_render()
         self.status_bar.showMessage("已删除选中分段（空白区间将保留原片画面）")
 
@@ -3679,10 +3997,14 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-    def _apply_preset(self, key: str, render_now: bool = True) -> None:
+    def _apply_preset(self, key: str, render_now: bool = True, record_history: bool = True) -> None:
         tpl = PRESET_BY_KEY.get(key)
         if not tpl:
             return
+        before = None
+        if record_history:
+            self._commit_pending_history()
+            before = self._capture_current_snapshot()
         self.active_preset_key = key
         self.params = tpl.params.copy()
         self._sync_ui_from_params(self.params)
@@ -3702,6 +4024,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
                 st.preset_key = key
             st.exported = False
             self._refresh_single_item_badge(st.key)
+        if record_history and before is not None:
+            self._push_undo_snapshot(before)
         self._refresh_ffmpeg_cli_display()
         self.status_bar.showMessage(f"已为当前素材应用风格模板: {tpl.name}")
         if render_now and self.media_info:
@@ -3744,6 +4068,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
 
     def _apply_quick_custom_text(self, template_text: str) -> None:
         """Fill custom text from a quick preset button and auto-enable the layer."""
+        self._commit_pending_history()
+        before = self._capture_current_snapshot()
         self.edit_custom_text.blockSignals(True)
         self.edit_custom_text.setText(template_text)
         self.edit_custom_text.blockSignals(False)
@@ -3751,7 +4077,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             self.chk_custom_text.blockSignals(True)
             self.chk_custom_text.setChecked(True)
             self.chk_custom_text.blockSignals(False)
-        self._on_param_ui_changed("custom_text_content")
+        self._on_param_ui_changed("custom_text_content", record_history=False)
+        self._push_undo_snapshot(before)
 
     def _pick_custom_text_color(self) -> None:
         init_col = QtGui.QColor(self.edit_custom_text_color.text().strip() or "#FFFFFF")
@@ -3766,7 +4093,36 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
             if chosen.isValid():
                 self.edit_custom_text_color.setText(chosen.name().upper())
 
-    def _on_param_ui_changed(self, _key: str) -> None:
+    def _on_param_ui_changed(self, _key: str, record_history: bool = True) -> None:
+        if self._restoring_history:
+            return
+
+        discrete_keys = {
+            "downscale_enabled",
+            "step_print_enabled",
+            "vlc_enabled",
+            "crt_enabled",
+            "light_leak_enabled",
+            "light_leak_side",
+            "date_stamp_enabled",
+            "vhs_head_switch_enabled",
+            "custom_text_enabled",
+            "custom_text_position",
+            "custom_text_shadow",
+            "osd_gauge_enabled",
+            "fps_mode",
+            "audio_mode",
+        }
+        is_discrete = _key in discrete_keys
+        discrete_before: EditSnapshot | None = None
+        if record_history:
+            if is_discrete:
+                self._commit_pending_history()
+                discrete_before = self._capture_current_snapshot()
+            elif self._pending_history_before is None:
+                self._pending_history_before = self._capture_current_snapshot()
+                self._pending_history_key = self.active_media_key
+
         # Auto-enable Custom Free Text Layer when user enters text or tweaks position/size/color
         if _key == "custom_text_content" and self.edit_custom_text.text().strip():
             if not self.chk_custom_text.isChecked():
@@ -3797,6 +4153,15 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
                 st.preset_key = None
             st.exported = False
             self._refresh_single_item_badge(st.key)
+
+        if record_history:
+            if is_discrete and discrete_before is not None:
+                self._push_undo_snapshot(discrete_before)
+            else:
+                if not self._is_dragging_control:
+                    self._history_coalesce_timer.start()
+                self._update_undo_redo_buttons()
+
         self._refresh_ffmpeg_cli_display()
         non_visual_keys = {
             "fps_mode",
@@ -3929,6 +4294,8 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
 
     def _load_preset_from_path(self, path: Path) -> None:
         try:
+            self._commit_pending_history()
+            before = self._capture_current_snapshot()
             name, loaded = load_preset_json(path)
             self.params = loaded
             self.active_preset_key = None
@@ -3940,6 +4307,7 @@ class LoFiStudioWindow(QtWidgets.QMainWindow):
                 st.preset_key = None
                 st.exported = False
                 self._refresh_single_item_badge(st.key)
+            self._push_undo_snapshot(before)
             self._refresh_ffmpeg_cli_display()
             if self.media_info:
                 self._trigger_preview_render()

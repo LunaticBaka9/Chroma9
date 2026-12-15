@@ -25,8 +25,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -261,6 +264,13 @@ fun StudioScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    UndoRedoButtonPair(
+                                        canUndo = state.canUndo,
+                                        canRedo = state.canRedo,
+                                        onUndo = { viewModel.undo() },
+                                        onRedo = { viewModel.redo() }
+                                    )
+                                    Spacer(Modifier.width(6.dp))
                                     PanelChipButton(
                                         label = "收起",
                                         icon = Icons.Default.ChevronRight,
@@ -279,7 +289,8 @@ fun StudioScreen(
                                             onMoveSegment = { id, s -> viewModel.moveSegment(id, s) },
                                             onSplitAtPlayhead = { viewModel.splitSegmentAtPlayhead() },
                                             onAddAtPlayhead = { viewModel.addSegmentAtPlayhead() },
-                                            onDeleteSelected = { viewModel.deleteSelectedSegment() }
+                                            onDeleteSelected = { viewModel.deleteSelectedSegment() },
+                                            onSegmentDragFinished = { viewModel.commitPendingHistory() }
                                         )
                                     }
                                 }
@@ -292,6 +303,7 @@ fun StudioScreen(
                                     onSelectTab = { viewModel.selectTab(it) },
                                     onUpdateParams = { debounce, fn -> viewModel.updateParams(debounce, fn) },
                                     onQuickCustomText = { viewModel.applyQuickCustomText(it) },
+                                    onCommitHistory = { viewModel.commitPendingHistory() },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .weight(1f)
@@ -382,15 +394,24 @@ fun StudioScreen(
                                             )
                                         ) {
                                             Text(
-                                                text = preset.name,
+                                                text = preset.shortLabel,
                                                 color = if (selected) accent else LoFiColors.TextPrimary,
                                                 fontSize = 11.sp,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                                             )
                                         }
                                     }
                                 }
+
+                                // Right-edge circular Undo / Redo buttons on collapsed capsule
+                                UndoRedoButtonPair(
+                                    canUndo = state.canUndo,
+                                    canRedo = state.canRedo,
+                                    onUndo = { viewModel.undo() },
+                                    onRedo = { viewModel.redo() }
+                                )
                             }
                         } else {
                             // Expanded / Half translucent floating control card
@@ -453,6 +474,13 @@ fun StudioScreen(
                                             modifier = Modifier.weight(1f)
                                         )
 
+                                        UndoRedoButtonPair(
+                                            canUndo = state.canUndo,
+                                            canRedo = state.canRedo,
+                                            onUndo = { viewModel.undo() },
+                                            onRedo = { viewModel.redo() }
+                                        )
+
                                         if (panelState == FloatingPanelState.HALF) {
                                             PanelChipButton(
                                                 label = "全展",
@@ -486,7 +514,8 @@ fun StudioScreen(
                                             onMoveSegment = { id, s -> viewModel.moveSegment(id, s) },
                                             onSplitAtPlayhead = { viewModel.splitSegmentAtPlayhead() },
                                             onAddAtPlayhead = { viewModel.addSegmentAtPlayhead() },
-                                            onDeleteSelected = { viewModel.deleteSelectedSegment() }
+                                            onDeleteSelected = { viewModel.deleteSelectedSegment() },
+                                            onSegmentDragFinished = { viewModel.commitPendingHistory() }
                                         )
                                     }
                                 }
@@ -500,6 +529,7 @@ fun StudioScreen(
                                     onSelectTab = { viewModel.selectTab(it) },
                                     onUpdateParams = { debounce, fn -> viewModel.updateParams(debounce, fn) },
                                     onQuickCustomText = { viewModel.applyQuickCustomText(it) },
+                                    onCommitHistory = { viewModel.commitPendingHistory() },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .weight(1f)
@@ -604,6 +634,61 @@ fun StudioScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun UndoRedoButtonPair(
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CircularHistoryButton(
+            icon = Icons.AutoMirrored.Filled.Undo,
+            contentDescription = "撤销",
+            enabled = canUndo,
+            onClick = onUndo
+        )
+        CircularHistoryButton(
+            icon = Icons.AutoMirrored.Filled.Redo,
+            contentDescription = "重做",
+            enabled = canRedo,
+            onClick = onRedo
+        )
+    }
+}
+
+@Composable
+private fun CircularHistoryButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = if (enabled) LoFiColors.BgElevated else LoFiColors.BgCard.copy(alpha = 0.55f),
+        border = BorderStroke(
+            1.dp,
+            if (enabled) LoFiColors.AccentTeal.copy(alpha = 0.72f) else LoFiColors.Border.copy(alpha = 0.45f)
+        ),
+        modifier = Modifier.size(30.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = if (enabled) LoFiColors.AccentTeal else LoFiColors.TextMuted.copy(alpha = 0.35f),
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }

@@ -2,6 +2,15 @@ package com.lofistudio.android.model
 
 import android.net.Uri
 
+/** Complete undo/redo snapshot for one media item (or global template). */
+data class EditSnapshot(
+    val params: FilterParams,
+    val presetKey: String?,
+    val segmentedMode: Boolean,
+    val segments: List<TimelineSegment>,
+    val selectedSegmentId: String?
+)
+
 data class MediaItemState(
     val id: String,
     val uri: Uri,
@@ -17,8 +26,24 @@ data class MediaItemState(
     val exported: Boolean = false,
     val segmentedMode: Boolean = false,
     val segments: List<TimelineSegment> = emptyList(),
-    val selectedSegmentId: String? = null
+    val selectedSegmentId: String? = null,
+    val undoStack: List<EditSnapshot> = emptyList(),
+    val redoStack: List<EditSnapshot> = emptyList()
 ) {
+    fun toEditSnapshot(): EditSnapshot = EditSnapshot(
+        params = params,
+        presetKey = presetKey,
+        segmentedMode = segmentedMode,
+        segments = segments,
+        selectedSegmentId = selectedSegmentId
+    )
+
+    val canUndo: Boolean
+        get() = undoStack.isNotEmpty()
+
+    val canRedo: Boolean
+        get() = redoStack.isNotEmpty()
+
     val selectedSegment: TimelineSegment?
         get() = if (isVideo && segmentedMode) {
             segments.firstOrNull { it.id == selectedSegmentId }
